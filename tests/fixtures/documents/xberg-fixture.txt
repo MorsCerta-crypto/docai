@@ -1,0 +1,2 @@
+Xberg fixture document.
+Invoice total: 42.

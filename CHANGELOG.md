@@ -1,0 +1,11 @@
+# Release Notes
+
+<!-- do not remove -->
+
+## 1.0.0
+
+- Complete vectorless rebuild as a public `fastship` library with 11 numbered literate notebooks (`00_core` through `10_cli`) in a strictly ascending import DAG.
+- Dual-mode PageIndex architecture (`mode="text"` and `mode="vision"`) selectable on every read, tree, search, ask, extract, and review call.
+- Replaced `python-docx` with `oxml` + `mdhtml2docx` and `openpyxl` with `oxl`; kept `render_pdf` (`reportlab`) as an optional `[pdf]` utility.
+- Removed embeddings, vector stores, `eu_providers`, `rules`, `boto3`, `httpx`, `sentence-transformers`, and `pandas`.
+- Added hand-written `docai/skill.py` (`pyskills` entry point) and `AnswerDotAI/workflows` (`ship-ci`, `ship-docs`).

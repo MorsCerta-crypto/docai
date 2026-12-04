@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "docai"
+dynamic = ["version"]
+description = "Vectorless document intelligence with text-based and vision-based PageIndex"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "Konrad", email = "62557233+MorsCerta-crypto@users.noreply.github.com" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Indexing",
+]
+dependencies = [
+    "fastcore>=2.1.12",
+    "xberg>=1.5.5",
+    "pillow>=11",
+]
+
+[project.optional-dependencies]
+llm = ["python-fastllm>=0.0.86"]
+office = [
+    "oxml>=0.1.7",
+    "mdhtml2docx>=0.1.8",
+    "oxl @ git+https://github.com/MorsCerta-crypto/oxl.git@v0.1.0",
+]
+pdf = ["reportlab>=4"]
+mcp = ["mcpmini>=0.0.5"]
+all = ["docai[llm,office,pdf,mcp]"]
+dev = ["fastship>=0.1.29", "fastaistyle", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
+
+[project.urls]
+Homepage = "https://github.com/MorsCerta-crypto/docai"
+Documentation = "https://MorsCerta-crypto.github.io/docai/"
+Repository = "https://github.com/MorsCerta-crypto/docai"
+Issues = "https://github.com/MorsCerta-crypto/docai/issues"
+
+[project.scripts]
+docai = "docai.cli:main"
+docai-mcp = "docai.cli:mcp_main"
+
+[project.entry-points.fastship]
+docai = "docai._modidx:d"
+
+[project.entry-points.pyskills]
+docai = "docai.skill"
+
+[tool.setuptools.dynamic]
+version = { attr = "docai.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["docai*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.chkstyle]
+skip_paths = [".venv", ".worktrees", "build", "dist", "_docs", "docai/_modidx.py"]
+
+[tool.fastship]
+branch = "main"
+release = "tag"
