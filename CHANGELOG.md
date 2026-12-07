@@ -2,6 +2,11 @@
 
 <!-- do not remove -->
 
+## 1.0.1
+
+- Added `asearch_units` to `docai.search` and `astructure_checklist`, `parse_register_rows`, `aextract_register`, `extract_precedence_from_text`, and `aextract_precedence` to `docai.review`.
+- Extended `reconcile_register` with `register_document_id` exclusion and `unlisted` file tracking, and added optional `context` and `precedence_rules` parameters to `arun_question`/`arun_checklist`.
+
 ## 1.0.0
 
 - Complete vectorless rebuild as a public `fastship` library with 11 numbered literate notebooks (`00_core` through `10_cli`) in a strictly ascending import DAG.

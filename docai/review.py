@@ -12,12 +12,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/review.md"""
 
 # %% auto #0
 __all__ = ['VALID_OUTCOMES', 'ChecklistQuestion', 'ReviewBudget', 'ChecklistFinding', 'checklist_templates', 'validate_finding',
-           'readable_trace', 'arun_question', 'run_question', 'arun_checklist', 'run_checklist', 'RegisterEntry',
-           'ReconciledEntry', 'RegisterReport', 'PrecedenceRule', 'PrecedenceResolution', 'reconcile_register',
-           'resolve_precedence', 'export_review_xlsx']
+           'readable_trace', 'arun_question', 'run_question', 'arun_checklist', 'run_checklist', 'astructure_checklist',
+           'RegisterEntry', 'ReconciledEntry', 'RegisterReport', 'PrecedenceRule', 'PrecedenceResolution',
+           'parse_register_rows', 'aextract_register', 'reconcile_register', 'extract_precedence_from_text',
+           'aextract_precedence', 'resolve_precedence', 'export_review_xlsx']
 
 # %% #8abaa2ed
-import re
+import json, re, uuid
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from typing import Any, Callable
@@ -27,7 +28,7 @@ from fastcore.meta import delegates
 from .core import Doc, Mode, check_mode, norm_ws
 from .llm import acall_llm
 from .tree import DocIndex, DocTree, IndexStore
-from .search import atree_search
+from .search import asearch_units, atree_search
 from .ground import locate_quote
 from .office import render_xlsx
 
@@ -117,10 +118,13 @@ async def arun_question(
     llm:str|Callable|None=None, # LLM callable or `fastllm` model name
     mode:Mode='text', # `"text"` or `"vision"` review mode
     budget:ReviewBudget|None=None, # Navigation round and read limits
+    context:dict|None=None, # Optional project/review context passed to synthesis
+    precedence_rules:list|None=None, # Optional confirmed precedence rules for conflicts
 )->ChecklistFinding:
     "Evaluate one `ChecklistQuestion` in `text` or `vision` mode with grounded citations."
     check_mode(mode)
-    q = question if isinstance(question, ChecklistQuestion) else ChecklistQuestion(**question)
+    qf = ChecklistQuestion.__dataclass_fields__
+    q = question if isinstance(question, ChecklistQuestion) else ChecklistQuestion(**{k: v for k, v in question.items() if k in qf})
     b = budget or ReviewBudget()
     sr = await atree_search(target, f'{q.instruction} {q.criteria}'.strip(), llm=llm, mode=mode,
         max_rounds=b.rounds, read_limit=b.unit_limit)
@@ -132,9 +136,13 @@ async def arun_question(
             sources=srcs, trace=sr.trace, mode=mode)
     imgs = [u['image'] for u in sr.units if u.get('image')][:6] if mode == 'vision' else None
     ctx = '\n\n'.join(f"[{u.get('filename', '')} | {u.get('locator', '')} | id={u.get('id', '')}]\n{(u.get('text') or '')[:2600]}" for u in sr.units)
+    extra = []
+    if context: extra.append(f'Context: {json.dumps(context, ensure_ascii=False)}')
+    if precedence_rules: extra.append(f'Precedence rules: {json.dumps([r if isinstance(r, dict) else vars(r) for r in precedence_rules], ensure_ascii=False)}')
+    extra_txt = ('\n' + '\n'.join(extra)) if extra else ''
     prompt = f'''Review the document evidence for this checklist question.
 Question: {q.instruction}
-Criteria: {q.criteria}
+Criteria: {q.criteria}{extra_txt}
 Reply ONLY with JSON: {{"outcome": "observation|conflict|not_found|unclear|incomplete", "observation": "...", "significance": "...", "uncertainties": "...", "next_steps": [], "sources": [{{"filename": "...", "locator": "...", "quote": "..."}}]}}
 
 Evidence:
@@ -144,7 +152,10 @@ Evidence:
         observation=str(raw.get('observation') or ''), significance=str(raw.get('significance') or ''),
         uncertainties=str(raw.get('uncertainties') or ''), next_steps=list(raw.get('next_steps') or []),
         sources=list(raw.get('sources') or []), trace=sr.trace, mode=mode)
-    return validate_finding(f, sr.units)
+    f = validate_finding(f, sr.units)
+    if precedence_rules and f.outcome == 'conflict' and f.sources and not f.precedence_scope:
+        f.precedence_scope = resolve_precedence(precedence_rules, f.sources).explanation
+    return f
 
 @delegates(arun_question)
 def run_question(target:Doc|DocTree|DocIndex|IndexStore, question:ChecklistQuestion|dict, **kwargs)->ChecklistFinding:
@@ -159,6 +170,8 @@ async def arun_checklist(
     mode:Mode='text', # `"text"` or `"vision"` review mode
     budget:ReviewBudget|None=None, # Per-question budget
     done_ids:set[str]|None=None, # Optional question IDs already completed (for resume)
+    context:dict|None=None, # Optional project/review context
+    precedence_rules:list|None=None, # Optional confirmed precedence rules for conflicts
 )->L:
     "Run a list of checklist questions in `text` or `vision` mode, skipping `done_ids` on resume."
     check_mode(mode)
@@ -167,7 +180,8 @@ async def arun_checklist(
     for q in questions:
         qid = q.id if isinstance(q, ChecklistQuestion) else q['id']
         if qid in skip: continue
-        out.append(await arun_question(target, q, llm=llm, mode=mode, budget=budget))
+        out.append(await arun_question(target, q, llm=llm, mode=mode, budget=budget,
+            context=context, precedence_rules=precedence_rules))
     return out
 
 @delegates(arun_checklist)
@@ -175,8 +189,36 @@ def run_checklist(target:Doc|DocTree|DocIndex|IndexStore, questions:list, **kwar
     "Synchronous wrapper around `arun_checklist`."
     return run_sync(arun_checklist(target, questions, **kwargs))
 
+async def astructure_checklist(
+    raw_text:str, # Raw customer checklist text or bullet list
+    *,
+    llm:str|Callable|None=None, # Optional LLM callable or `fastllm` model name
+    chunk_size:int=12000, # Maximum characters per LLM structuring chunk
+)->L:
+    "Convert raw customer checklist text into structured `ChecklistQuestion` items."
+    text = str(raw_text or '').strip()
+    if not text: raise ValueError('Checklist text must not be empty.')
+    if llm is None:
+        return L(ChecklistQuestion(id=f'q-{i+1}', instruction=ln)
+            for i, ln in enumerate(s.strip(' -•*\t') for s in text.splitlines() if s.strip()) if ln)
+    out = L()
+    for off in range(0, len(text), chunk_size):
+        prompt = f'''Structure ONLY these customer review questions as JSON {{"questions": [{{"instruction": "...", "priority": "high|normal|low", "criteria": "..."}}]}}. Do not invent generic checks.
+
+{text[off:off+chunk_size]}'''
+        res = await acall_llm(prompt, llm=llm, schema=dict)
+        items = res.get('questions', res) if isinstance(res, dict) else res
+        for item in items or []:
+            if (inst := str((item or {}).get('instruction') or '').strip()):
+                out.append(ChecklistQuestion(id=uuid.uuid4().hex[:12], instruction=inst,
+                    priority=str(item.get('priority') or 'normal'), criteria=str(item.get('criteria') or '')))
+    if not out: raise ValueError('No checklist questions detected.')
+    return out
+
 # %% #f8559cf8
 _REV_RE = re.compile(r'(?i)(?:^|[^a-z0-9]|_)(?:(?:rev(?:ision)?|index|stand)\.?\s*[:\-_]?\s*([A-Z0-9]+(?:\.[0-9]+)*)|v\.?\s*[:\-_]?\s*(\d+(?:\.[0-9]+)*))')
+_PRECEDENCE_RE = re.compile(r'(?i)(rangfolge|vorrang|priority of documents|order of precedence|sub-clause\s*1\.5|vob/b\s*§\s*1)')
+_RANK_LINE_RE = re.compile(r'^\s*(?:(\d+)[\.)]|([a-z])[\.)]|[-•])\s+(.{3,160})$')
 
 @dataclass
 class RegisterEntry:
@@ -191,7 +233,7 @@ class ReconciledEntry:
     listed_ref:str
     listed_title:str
     listed_revision:str
-    status:str # `"matched"`, `"revision_mismatch"`, or `"missing"`
+    status:str # `"matched"`, `"revision_mismatch"`, `"missing"`, or `"unlisted"`
     matched_document_id:str|None=None
 
 @dataclass
@@ -225,28 +267,96 @@ def _norm_rev(v:Any)->str:
     m = _REV_RE.search(s)
     return _norm_alnum((m.group(1) or m.group(2)) if m else s)
 
+def parse_register_rows(units:list[dict])->L:
+    "Extract structured `RegisterEntry` items from text or pipe/tab-delimited table units."
+    out = L()
+    for u in units or []:
+        text = str(u.get('text') or '').strip()
+        if not text: continue
+        if ' | ' in text and ':' in text:
+            kv = {k.strip().casefold(): v.strip() for p in text.split(' | ') if ':' in p for k, v in [p.split(':', 1)]}
+            ref = next((v for k, v in kv.items() if any(t in k for t in ('nr', 'no', 'ref', 'datei', 'file', 'dok', 'code', 'anlage'))), '')
+            title = next((v for k, v in kv.items() if any(t in k for t in ('titel', 'title', 'bezeichnung', 'name', 'dokument', 'inhalt'))), '')
+            rev = next((v for k, v in kv.items() if any(t in k for t in ('rev', 'index', 'version', 'stand'))), '')
+            if ref or title:
+                out.append(RegisterEntry(ref[:200], (title or ref)[:300], rev[:60], u.get('id')))
+                continue
+        for line in text.splitlines():
+            clean = line.strip()
+            if len(clean) < 4: continue
+            m = _REV_RE.search(clean)
+            rev = (m.group(1) or m.group(2)) if m else ''
+            parts = [p.strip() for p in re.split(r'\t|\s{2,}|\|', clean) if p.strip()]
+            if len(parts) >= 2: out.append(RegisterEntry(parts[0][:200], parts[1][:300], rev[:60], u.get('id')))
+    return out
+
+async def aextract_register(
+    target:Doc|DocTree|DocIndex|IndexStore, # Document or multi-document index
+    *,
+    document_id:str|None=None, # Optional explicit register document ID
+)->L:
+    "Search a document package for document register units and parse them into `RegisterEntry` items."
+    units = await asearch_units(target, '', categories=None if document_id else ['document_register'],
+        document_id=document_id, limit=200)
+    if not units and not document_id: units = await asearch_units(target, 'verzeichnis anlage register', limit=80)
+    return parse_register_rows(units)
+
 def reconcile_register(
     entries:list[RegisterEntry], # Entries parsed from a document register
     documents:list[dict], # Uploaded document dicts `[{id, filename}]`
+    *,
+    register_document_id:str='', # Optional register document ID excluded from comparison
 )->RegisterReport:
-    "Match listed register entries against uploaded documents and flag missing or revision-mismatched files."
-    out, counts = [], dict(matched=0, revision_mismatch=0, missing=0)
+    "Match listed register entries against uploaded documents and flag missing, mismatched, or unlisted files."
+    docs = [d for d in (documents or []) if d.get('id') != register_document_id]
+    out, matched_ids, counts = [], set(), dict(matched=0, revision_mismatch=0, missing=0, unlisted=0)
     for idx, e in enumerate(entries, 1):
         ref_n, title_n, rev_n = _norm_alnum(e.listed_ref), _norm_alnum(e.listed_title), _norm_rev(e.listed_revision)
-        best_doc = None
-        for d in documents or []:
-            fn_n = _norm_alnum(d.get('filename', ''))
-            if (ref_n and len(ref_n) >= 3 and ref_n in fn_n) or (title_n and len(title_n) >= 5 and title_n in fn_n):
-                best_doc = d
-                break
+        best_doc = next((d for d in docs if (fn_n := _norm_alnum(d.get('filename', ''))) and
+            ((ref_n and len(ref_n) >= 3 and ref_n in fn_n) or (title_n and len(title_n) >= 5 and title_n in fn_n))), None)
         if best_doc is None: status, did = 'missing', None
         else:
             did = best_doc.get('id')
+            matched_ids.add(did)
             doc_rev = _norm_rev(best_doc.get('filename', ''))
             status = 'revision_mismatch' if (rev_n and doc_rev and rev_n != doc_rev) else 'matched'
         counts[status] += 1
         out.append(ReconciledEntry(idx, e.listed_ref, e.listed_title, e.listed_revision, status, did))
+    for extra_idx, d in enumerate(docs, len(entries) + 1):
+        if d.get('id') not in matched_ids:
+            counts['unlisted'] += 1
+            out.append(ReconciledEntry(extra_idx, '', str(d.get('filename') or ''), '', 'unlisted', d.get('id')))
     return RegisterReport(entries=out, counts=counts)
+
+def extract_precedence_from_text(
+    text:str, # Contract clause text describing document priority
+    *,
+    document_id:str|None=None, # Optional source document ID
+)->L:
+    "Extract draft `PrecedenceRule` items from numbered or bulleted lines in a contract clause."
+    out = L()
+    for line in str(text or '').splitlines():
+        if not (m := _RANK_LINE_RE.match(line)): continue
+        label = m.group(3).strip(' ;,.')
+        if len(label) < 3: continue
+        rank = int(m.group(1)) if m.group(1) else (ord(m.group(2).lower()) - ord('a') + 1 if m.group(2) else len(out) + 1)
+        out.append(PrecedenceRule(rank_order=rank, label=label[:160], document_id=document_id, source_quote=norm_ws(line)[:200]))
+    return out
+
+async def aextract_precedence(
+    target:Doc|DocTree|DocIndex|IndexStore, # Document or multi-document index
+)->L:
+    "Search a document package for precedence clauses and extract draft `PrecedenceRule` items."
+    units = await asearch_units(target, 'rangfolge vorrang priority precedence sub-clause', limit=30)
+    seen, out = set(), L()
+    for u in units:
+        if not _PRECEDENCE_RE.search(str(u.get('text') or '')): continue
+        for r in extract_precedence_from_text(u.get('text') or '', document_id=u.get('document_id')):
+            key = (r.rank_order, r.label.casefold())
+            if key not in seen:
+                seen.add(key)
+                out.append(r)
+    return out
 
 def resolve_precedence(
     rules:list[PrecedenceRule|dict], # Confirmed precedence rules ordered by `rank_order`
