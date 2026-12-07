@@ -2,6 +2,10 @@
 
 <!-- do not remove -->
 
+## 1.0.2
+
+- Replaced direct git URL for `oxl` in `[project.optional-dependencies].office` with standard PEP 508 requirement `oxl>=0.1.0` (retaining `[tool.uv.sources]` for standalone development) so index-installed wheels resolve cleanly under `uv`.
+
 ## 1.0.1
 
 - Added `asearch_units` to `docai.search` and `astructure_checklist`, `parse_register_rows`, `aextract_register`, `extract_precedence_from_text`, and `aextract_precedence` to `docai.review`.

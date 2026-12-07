@@ -27,7 +27,7 @@ llm = ["python-fastllm>=0.0.86"]
 office = [
     "oxml>=0.1.7",
     "mdhtml2docx>=0.1.8",
-    "oxl @ git+https://github.com/MorsCerta-crypto/oxl.git@v0.1.0",
+    "oxl>=0.1.0",
 ]
 pdf = ["reportlab>=4"]
 mcp = ["mcpmini>=0.0.5"]
@@ -67,3 +67,6 @@ skip_paths = [".venv", ".worktrees", "build", "dist", "_docs", "docai/_modidx.py
 [tool.fastship]
 branch = "main"
 release = "tag"
+
+[tool.uv.sources]
+oxl = { git = "https://github.com/MorsCerta-crypto/oxl.git", tag = "v0.1.0" }
