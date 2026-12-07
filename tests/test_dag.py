@@ -2,7 +2,7 @@ import ast, inspect
 from pathlib import Path
 import docai
 
-ORDER = ['core', 'read', 'llm', 'tree', 'search', 'ground', 'extract', 'diff', 'office', 'review', 'cli']
+ORDER = ['core', 'read', 'llm', 'tree', 'search', 'ground', 'extract', 'diff', 'office', 'review', 'cli', 'pg']
 FORBIDDEN_IMPORTS = {'boto3', 'httpx', 'sentence_transformers', 'docx', 'openpyxl', 'pandas'}
 FORBIDDEN_WORDS = ('EmbeddingConfig', 'BedrockTitan', 'XbergEmbeddingAdapter', 'eu_providers', 'SentenceTransformer')
 

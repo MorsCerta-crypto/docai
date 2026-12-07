@@ -31,7 +31,8 @@ office = [
 ]
 pdf = ["reportlab>=4"]
 mcp = ["mcpmini>=0.0.5"]
-all = ["docai[llm,office,pdf,mcp]"]
+postgres = ["asyncpg>=0.30"]
+all = ["docai[llm,office,pdf,mcp,postgres]"]
 dev = ["fastship>=0.1.29", "fastaistyle", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
 
 [project.urls]

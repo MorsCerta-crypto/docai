@@ -232,7 +232,8 @@ def _guess_mime(filename:str, data:bytes)->str:
 
 async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False)->Doc:
     import xberg
-    cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True))
+    ocr_cfg = xberg.OcrConfig(enabled=True) if ocr else None
+    cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=ocr_cfg, disable_ocr=not ocr)
     res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)
     if not res.results: raise RuntimeError(f'xberg returned no results for {filename!r}')
     item = res.results[0]

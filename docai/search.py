@@ -56,6 +56,7 @@ def bm25_search(
     *,
     categories:list[str]|None=None, # Optional category filter
     document_id:str|None=None, # Optional document filter
+    document_ids:list[str]|None=None, # Optional set of allowed document IDs
     limit:int=20, # Maximum hits returned
     offset:int=0, # Pagination offset
     k1:float=1.5, # BM25 term-frequency saturation
@@ -64,7 +65,9 @@ def bm25_search(
     "Rank `units` with vectorless Okapi BM25 over original text, headings, and summaries."
     qs = list(dict.fromkeys(_terms(query)))
     cats = set(categories or [])
-    pool = [u for u in units if (not document_id or u.document_id == document_id) and (not cats or (cats & set(u.categories)))]
+    allowed = set(document_ids) if document_ids is not None else None
+    pool = [u for u in units if (not document_id or u.document_id == document_id)
+        and (allowed is None or u.document_id in allowed) and (not cats or (cats & set(u.categories)))]
     if not pool: return dict(hits=[], total=0, next_offset=None)
     if not qs:
         hits = [IndexHit(u.id, u.document_id, u.filename, u.locator, 'original', 1.0,
@@ -126,18 +129,22 @@ def _citations_from_units(units:list[dict])->list[Source]:
         locator=str(u.get('locator') or ''), page=u.get('page'), unit_id=str(u.get('id') or ''),
         snippet=norm_ws(u.get('text') or '')[:240]) for u in units]
 
-async def _store_bm25(idx:DocIndex, query:str, *, categories=None, document_id=None, limit:int=12)->dict:
+async def _store_bm25(idx:DocIndex, query:str, *, categories=None, document_id=None, document_ids=None, limit:int=12)->dict:
     if hasattr(idx.store, 'units'):
-        return bm25_search(idx.store.units, query, categories=categories, document_id=document_id, limit=limit)
+        return bm25_search(idx.store.units, query, categories=categories, document_id=document_id, document_ids=document_ids, limit=limit)
     if hasattr(idx.store, 'search'):
-        return await idx.store.search(query, categories=categories, document_id=document_id, limit=limit)
+        kw = dict(categories=categories, document_id=document_id, limit=limit)
+        if document_ids is not None:
+            import inspect
+            if 'document_ids' in inspect.signature(idx.store.search).parameters: kw['document_ids'] = document_ids
+        return await idx.store.search(query, **kw)
     return dict(hits=[], total=0, next_offset=None)
 
 async def asearch_units(target:Doc|DocTree|DocIndex|IndexStore, query:str, *, categories:list[str]|None=None,
-    document_id:str|None=None, limit:int=80)->list[dict]:
+    document_id:str|None=None, document_ids:list[str]|None=None, limit:int=80)->list[dict]:
     "Find and read matching original units across any `Doc`, `DocTree`, `DocIndex`, or `IndexStore`."
     idx = await _as_index(target)
-    res = await _store_bm25(idx, query, categories=categories, document_id=document_id, limit=limit)
+    res = await _store_bm25(idx, query, categories=categories, document_id=document_id, document_ids=document_ids, limit=limit)
     uids = [h['unit_id'] for h in (res.get('hits') or [])]
     return await idx.read(uids, limit=12000) if uids else []
 
@@ -148,6 +155,7 @@ async def atree_search(
     llm:str|Callable|None=None, # Optional LLM callable or `fastllm` model name
     mode:Mode='text', # `"text"` reads unit text; `"vision"` feeds page images into the LLM
     categories:list[str]|None=None, # Optional category filter
+    document_ids:list[str]|None=None, # Optional document ID scope
     max_rounds:int=4, # Maximum LLM navigation turns
     read_limit:int=8, # Maximum units read into context
 )->SearchResult:
@@ -156,9 +164,13 @@ async def atree_search(
     if isinstance(target, Doc) and mode == 'vision': target.page_images()
     idx = await _as_index(target, mode=mode)
     catalog = await idx.outline(None, limit=40)
-    initial = await _store_bm25(idx, query, categories=categories, limit=10)
+    if document_ids is not None:
+        allowed = {str(d) for d in document_ids}
+        if 'documents' in catalog: catalog['documents'] = [d for d in catalog['documents'] if str(d.get('document_id') or d.get('id')) in allowed]
+        if 'nodes' in catalog: catalog['nodes'] = [n for n in catalog['nodes'] if str(n.get('document_id') or n.get('id')) in allowed]
+    initial = await _store_bm25(idx, query, categories=categories, document_ids=document_ids, limit=10)
     trace = [dict(action=dict(action='outline', document_id=None), result=catalog),
-        dict(action=dict(action='search', query=query, categories=categories), result=initial)]
+        dict(action=dict(action='search', query=query, categories=categories, document_ids=document_ids), result=initial)]
     read_map = {}
     want_img = mode == 'vision'
     if llm is None:
@@ -183,7 +195,7 @@ async def atree_search(
             res = await idx.outline(act.get('document_id') or None, max_depth=int(act.get('max_depth') or 3))
         elif kind == 'search':
             res = await _store_bm25(idx, str(act.get('query') or query), categories=act.get('categories') or categories,
-                document_id=act.get('document_id') or None, limit=12)
+                document_id=act.get('document_id') or None, document_ids=document_ids, limit=12)
         elif kind == 'reference':
             res = await idx.resolve_ref(str(act.get('reference') or ''))
         elif kind == 'read':
@@ -231,13 +243,14 @@ async def aask(
     llm:str|Callable|None=None, # LLM callable or `fastllm` model name
     mode:Mode='text', # `"text"` or `"vision"` PageIndex retrieval and answering
     categories:list[str]|None=None, # Optional category filter
+    document_ids:list[str]|None=None, # Optional document ID scope
     max_rounds:int=4, # Maximum navigation rounds
     read_limit:int=6, # Maximum units passed to answer synthesis
 )->Answer:
     "Answer `question` vectorlessly in `text` or `vision` mode with verifiable source citations."
     check_mode(mode)
     sr = await atree_search(target, question, llm=llm, mode=mode, categories=categories,
-        max_rounds=max_rounds, read_limit=read_limit)
+        document_ids=document_ids, max_rounds=max_rounds, read_limit=read_limit)
     if llm is None:
         summary = '\n\n'.join(f"[{u.get('locator', '')}] {norm_ws(u.get('text') or '')[:300]}" for u in sr.units)
         return Answer(question=question, text=summary or 'No relevant passages found.', mode=mode,
