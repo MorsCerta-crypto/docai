@@ -19,6 +19,7 @@ import hashlib, re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from fastcore.foundation import L
+from fastcore.basics import patch
 
 # %% #47d57107
 Mode = Literal['text', 'vision']
@@ -55,6 +56,7 @@ def estimate_tokens(text:str)->int:
     s = str(text or '')
     return max(1, (len(s) + 3) // 4) if s.strip() else 0
 
+# %% #98c7d670
 def path_categories(filename:str)->L:
     "Infer document categories from a filename or archive path."
     low = str(filename or '').casefold()
@@ -128,12 +130,14 @@ class Unit:
     image:bytes|None=None # Rendered image bytes when in vision mode
     metadata:dict[str,Any]=field(default_factory=dict) # Extra unit metadata
 
-    def to_dict(self, include_image:bool=False)->dict[str,Any]:
-        d = dict(id=self.id, document_id=self.document_id, version_id=self.version_id, ordinal=self.ordinal, locator=self.locator,
-            text=self.text, filename=self.filename, page=self.page, read_status=self.read_status, heading=self.heading,
-            summary=self.summary, categories=list(self.categories), references=list(self.references), metadata=dict(self.metadata))
-        if include_image: d['image'] = self.image
-        return d
+# %% #29f0091a
+@patch
+def to_dict(self:Unit, include_image:bool=False)->dict[str,Any]:
+    d = dict(id=self.id, document_id=self.document_id, version_id=self.version_id, ordinal=self.ordinal, locator=self.locator,
+        text=self.text, filename=self.filename, page=self.page, read_status=self.read_status, heading=self.heading,
+        summary=self.summary, categories=list(self.categories), references=list(self.references), metadata=dict(self.metadata))
+    if include_image: d['image'] = self.image
+    return d
 
 # %% #d230a1d8
 @dataclass
@@ -159,34 +163,40 @@ class Doc:
     @property
     def categories(self)->L: return L(self.metadata.get('categories')) or path_categories(self.filename)
 
-    def to_units(self, version_id:str='v1', categories:list[str]|None=None)->L:
-        "Convert pages into addressable `Unit` records preserving locators and page images."
-        cats = list(categories) if categories else list(self.categories)
-        return L(Unit(id=stable_id(self.id, version_id, idx, p.locator), document_id=self.id, ordinal=idx, locator=p.locator,
-            text=p.text, filename=self.filename, page=p.number, version_id=version_id, read_status=p.status, heading=p.heading,
-            categories=list(cats), image=p.image, metadata=dict(p.metadata)) for idx, p in enumerate(self.pages))
+# %% #0dc90d2a
+@patch
+def to_units(self:Doc, version_id:str='v1', categories:list[str]|None=None)->L:
+    "Convert pages into addressable `Unit` records preserving locators and page images."
+    cats = list(categories) if categories else list(self.categories)
+    return L(Unit(id=stable_id(self.id, version_id, idx, p.locator), document_id=self.id, ordinal=idx, locator=p.locator,
+        text=p.text, filename=self.filename, page=p.number, version_id=version_id, read_status=p.status, heading=p.heading,
+        categories=list(cats), image=p.image, metadata=dict(p.metadata)) for idx, p in enumerate(self.pages))
 
-    @classmethod
-    def from_text(cls, text:str, filename:str='document.txt', id:str|None=None)->'Doc':
-        "Create a single-page `Doc` from plain text or Markdown."
-        raw = str(text or '')
-        return cls(id=id or stable_id(filename, raw[:512]), filename=filename, pages=L([Page(1, raw)]), mime_type='text/plain')
+# %% #db45ec5d
+@patch(cls_method=True)
+def from_text(cls:Doc, text:str, filename:str='document.txt', id:str|None=None)->'Doc':
+    "Create a single-page `Doc` from plain text or Markdown."
+    raw = str(text or '')
+    return cls(id=id or stable_id(filename, raw[:512]), filename=filename, pages=L([Page(1, raw)]), mime_type='text/plain')
 
-    @classmethod
-    def from_pages(cls, pages:list, filename:str='document.txt', id:str|None=None, outline:list|None=None)->'Doc':
-        "Create a `Doc` from strings, dicts, or `Page` instances."
-        ps = L()
-        for i, item in enumerate(pages, 1):
-            if isinstance(item, Page): ps.append(item)
-            elif isinstance(item, str): ps.append(Page(i, item))
-            else: ps.append(Page(int(item.get('page') or i), str(item.get('text') or ''), locator=str(item.get('locator') or ''),
-                heading=str(item.get('heading') or ''), image=item.get('image'), status=str(item.get('status') or '')))
-        seed = ps[0].text[:256] if ps else ''
-        return cls(id=id or stable_id(filename, len(ps), seed), filename=filename, pages=ps, outline=list(outline or []))
+# %% #1985c2a7
+@patch(cls_method=True)
+def from_pages(cls:Doc, pages:list, filename:str='document.txt', id:str|None=None, outline:list|None=None)->'Doc':
+    "Create a `Doc` from strings, dicts, or `Page` instances."
+    ps = L()
+    for i, item in enumerate(pages, 1):
+        if isinstance(item, Page): ps.append(item)
+        elif isinstance(item, str): ps.append(Page(i, item))
+        else: ps.append(Page(int(item.get('page') or i), str(item.get('text') or ''), locator=str(item.get('locator') or ''),
+            heading=str(item.get('heading') or ''), image=item.get('image'), status=str(item.get('status') or '')))
+    seed = ps[0].text[:256] if ps else ''
+    return cls(id=id or stable_id(filename, len(ps), seed), filename=filename, pages=ps, outline=list(outline or []))
 
-    def _repr_markdown_(self)->str:
-        imgs = sum(p.image is not None for p in self.pages)
-        return f'**Doc** `{self.filename or self.id}` — {self.n_pages} pages ({imgs} images, ~{estimate_tokens(self.text)} tokens)' 
+# %% #6ce8a7ac
+@patch
+def _repr_markdown_(self:Doc)->str:
+    imgs = sum(p.image is not None for p in self.pages)
+    return f'**Doc** `{self.filename or self.id}` — {self.n_pages} pages ({imgs} images, ~{estimate_tokens(self.text)} tokens)'
 
 # %% #c724c76a
 @dataclass

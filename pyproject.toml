@@ -17,22 +17,24 @@ classifiers = [
     "Topic :: Text Processing :: Indexing",
 ]
 dependencies = [
-    "fastcore>=2.1.12",
+    "fastcore>=2.3.16",
     "xberg>=1.5.5",
     "pillow>=11",
 ]
 
 [project.optional-dependencies]
 llm = ["python-fastllm>=0.0.86"]
+ocr = ["httpx>=0.28"]
 office = [
     "oxml>=0.1.7",
     "mdhtml2docx>=0.1.8",
     "oxl>=0.1.0",
+    "defusedxml>=0.7",
 ]
 pdf = ["reportlab>=4"]
 mcp = ["mcpmini>=0.0.5"]
 postgres = ["asyncpg>=0.30"]
-all = ["docai[llm,office,pdf,mcp,postgres]"]
+all = ["docai[llm,ocr,office,pdf,mcp,postgres]"]
 dev = ["fastship>=0.1.29", "fastaistyle", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
 
 [project.urls]
@@ -59,6 +61,7 @@ include = ["docai*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+addopts = "-p asyncio"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
@@ -69,5 +72,7 @@ skip_paths = [".venv", ".worktrees", "build", "dist", "_docs", "docai/_modidx.py
 branch = "main"
 release = "tag"
 
-[tool.uv.sources]
-oxl = { git = "https://github.com/MorsCerta-crypto/oxl.git", tag = "v0.1.0" }
+
+[[tool.uv.index]]
+name = "ease"
+url = "https://europe-west3-python.pkg.dev/ease-artifacts/ease-python/simple/"

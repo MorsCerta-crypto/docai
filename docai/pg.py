@@ -24,6 +24,9 @@ from .core import path_categories, stable_id
 from .search import search_origin
 from .tree import DocIndex
 
+_Record = dict[str, Any]
+_Where = list[str]
+
 # %% #d4fb279b
 _TERM_RE = re.compile(r'[a-zA-Z0-9äöüÄÖÜß]+')
 _CAST_PARAM_RE = re.compile(r'\$(\d+)::([a-zA-Z0-9_\[\]]+)')
@@ -61,19 +64,21 @@ def fts_sql(
     rank = f"(ts_rank_cd({tsv_col}, websearch_to_tsquery('{lang}', ${qi})) * 4.0 + {or_rank} * 1.5 + {tail})"
     return cond, rank
 
+# %% #e09523d1
 @delegates(fts_sql)
 def german_fts_sql(query:str, params:list, **kwargs)->tuple[str,str]:
     "German-configured `fts_sql` combining `websearch_to_tsquery`, prefix OR-tsquery, and `pg_trgm`."
     return fts_sql(query, params, lang='german', **kwargs)
 
 # %% #145b431c
-def adapt_pg_sql(sql:str, params:list)->tuple[str,dict[str,Any]]:
+def adapt_pg_sql(sql:str, params:list)->tuple[str,_Record]:
     "Convert `$1` / `$1::type` PostgreSQL placeholders to named `:p1` / `CAST(:p1 AS type)` bindings."
     out = _CAST_PARAM_RE.sub(r'CAST(:p\1 AS \2)', sql)
     out = _PLAIN_PARAM_RE.sub(r':p\1', out)
     return out, {f'p{i}': v for i, v in enumerate(params, 1)}
 
-async def pg_fetch(db:Any, sql:str, params:list)->list[dict[str,Any]]:
+# %% #ff479b7b
+async def pg_fetch(db:Any, sql:str, params:list)->list[_Record]:
     "Execute a read query on `asyncpg`/`fastasyncpg`, SQLAlchemy `AsyncSession`, or an async callable."
     if callable(db): return [dict(r) for r in await db(sql, params)]
     if hasattr(db, 'fetch'): return [dict(r) for r in await db.fetch(sql, *params)]
@@ -110,19 +115,21 @@ class PgSchema:
     doc_id_cast:str='' # `'int'` when `documents.id` is integer, else `''`
     lang:str='german' # PostgreSQL full-text search configuration
 
-    @classmethod
-    def two_table(cls, **overrides)->'PgSchema':
-        "Preset for separate `document_units` and `document_index_nodes` tables."
-        return cls(**overrides)
+# %% #4373e304
+@patch(cls_method=True)
+def two_table(cls:PgSchema, **overrides)->'PgSchema':
+    "Preset for separate `document_units` and `document_index_nodes` tables."
+    return cls(**overrides)
 
-    @classmethod
-    def single_table(cls, **overrides)->'PgSchema':
-        "Preset for unified `document_index_nodes` storing both `'node'` and `'unit'` rows."
-        d = dict(units_table='document_index_nodes', nodes_table='document_index_nodes', unit_id_col='node_id',
-            node_id_col='node_id', node_type_col='node_type', unit_heading_col='title', unit_page_col='page_start',
-            unit_row_id_col='id', unit_category_col='', doc_name_col='name', doc_category_col='', doc_summary_col='summary',
-            doc_hash_col='hash', doc_tsv_col='search_vector', unit_tsv_col='', node_tsv_col='', doc_id_cast='int')
-        return cls(**(d | overrides))
+# %% #04af3dd8
+@patch(cls_method=True)
+def single_table(cls:PgSchema, **overrides)->'PgSchema':
+    "Preset for unified `document_index_nodes` storing both `'node'` and `'unit'` rows."
+    d = dict(units_table='document_index_nodes', nodes_table='document_index_nodes', unit_id_col='node_id',
+        node_id_col='node_id', node_type_col='node_type', unit_heading_col='title', unit_page_col='page_start',
+        unit_row_id_col='id', unit_category_col='', doc_name_col='name', doc_category_col='', doc_summary_col='summary',
+        doc_hash_col='hash', doc_tsv_col='search_vector', unit_tsv_col='', node_tsv_col='', doc_id_cast='int')
+    return cls(**(d | overrides))
 
 # %% #7e595324
 @patch
@@ -130,25 +137,30 @@ def unit_tsv(self:PgSchema, alias:str='u')->str:
     if self.unit_tsv_col: return f'{alias}.{self.unit_tsv_col}'
     return f"to_tsvector('{self.lang}', COALESCE({alias}.{self.unit_heading_col}, '') || ' ' || COALESCE({alias}.summary, '') || ' ' || COALESCE({alias}.text, ''))"
 
+# %% #814ed8c1
 @patch
 def node_tsv(self:PgSchema, alias:str='n')->str:
     if self.node_tsv_col: return f'{alias}.{self.node_tsv_col}'
     return f"to_tsvector('{self.lang}', COALESCE({alias}.title, '') || ' ' || COALESCE({alias}.summary, '') || ' ' || COALESCE({alias}.text, ''))"
 
+# %% #25e5f5cd
 @patch
 def coerce_doc_id(self:PgSchema, doc_id:Any)->Any:
     if doc_id is None: return None
     if self.doc_id_cast == 'int': return int(str(doc_id)) if str(doc_id).isdigit() else None
     return str(doc_id)
 
+# %% #d612b82b
 @patch
 def coerce_doc_ids(self:PgSchema, doc_ids:list|tuple|set)->list:
     if self.doc_id_cast == 'int': return [int(str(x)) for x in doc_ids if str(x).isdigit()]
     return [str(x) for x in doc_ids]
 
+# %% #377fb555
 @patch
 def doc_id_array_cast(self:PgSchema)->str: return '::integer[]' if self.doc_id_cast == 'int' else '::text[]'
 
+# %% #16cca9dc
 def _node_dict(r:dict, *, id_col:str='id', summary_limit:int=320)->dict[str,Any]:
     return dict(id=str(r.get(id_col) or r.get('id') or ''), parent_id=r.get('parent_id'), title=str(r.get('title') or ''),
         level=int(r.get('level') or 0), page_start=r.get('page_start'), page_end=r.get('page_end'),
@@ -174,22 +186,72 @@ class PostgresIndexStore:
         self.document_ids = list(document_ids) if document_ids is not None else None
         self.image_loader, self.thresh = image_loader, thresh
 
-    def _base(self, *, alias:str='u', kind:str='unit', extra_doc_ids:list|None=None)->tuple[list,list[str],bool]:
-        s = self.schema
-        params, wheres = list(self.scope_params), []
-        if self.scope_where: wheres.append(f'({self.scope_where})')
-        if s.tenant_col and params: wheres.append(f'{alias}.{s.tenant_col}=$1{s.tenant_cast}')
-        if s.node_type_col and kind: wheres.append(f"{alias}.{s.node_type_col}='{kind}'")
-        eff_ids = self.document_ids
-        if extra_doc_ids is not None:
-            cand = s.coerce_doc_ids(extra_doc_ids)
-            eff_ids = [x for x in cand if x in set(s.coerce_doc_ids(eff_ids))] if eff_ids is not None else cand
-        elif eff_ids is not None: eff_ids = s.coerce_doc_ids(eff_ids)
-        if eff_ids is not None:
-            if not eff_ids: return params, wheres, True
-            params.append(eff_ids)
-            wheres.append(f'd.id = ANY(${len(params)}{s.doc_id_array_cast()})')
-        return params, wheres, False
+# %% #36053284
+@patch
+def _base(self:PostgresIndexStore, *, alias:str='u', kind:str='unit', extra_doc_ids:list|None=None)->tuple[list,_Where,bool]:
+    s = self.schema
+    params, wheres = list(self.scope_params), []
+    if self.scope_where: wheres.append(f'({self.scope_where})')
+    if s.tenant_col and params: wheres.append(f'{alias}.{s.tenant_col}=$1{s.tenant_cast}')
+    if s.node_type_col and kind: wheres.append(f"{alias}.{s.node_type_col}='{kind}'")
+    eff_ids = self.document_ids
+    if extra_doc_ids is not None:
+        cand = s.coerce_doc_ids(extra_doc_ids)
+        eff_ids = [x for x in cand if x in set(s.coerce_doc_ids(eff_ids))] if eff_ids is not None else cand
+    elif eff_ids is not None: eff_ids = s.coerce_doc_ids(eff_ids)
+    if eff_ids is not None:
+        if not eff_ids: return params, wheres, True
+        params.append(eff_ids)
+        wheres.append(f'd.id = ANY(${len(params)}{s.doc_id_array_cast()})')
+    return params, wheres, False
+
+# %% #c8ed4db0
+@delegates(PostgresIndexStore.__init__)
+def pg_index(db:Any, **kwargs)->DocIndex:
+    "Return a `DocIndex` backed by `PostgresIndexStore`."
+    return DocIndex(PostgresIndexStore(db, **kwargs))
+
+# %% #460553fe
+@patch
+def _search_scope(self:PostgresIndexStore, document_id, document_ids, categories):
+    s = self.schema
+    params, wheres, empty = self._base(alias='u', kind='unit', extra_doc_ids=document_ids)
+    if empty: return params, wheres, True
+    if document_id is not None:
+        did = s.coerce_doc_id(document_id)
+        if did is None: return params, wheres, True
+        params.append(did)
+        wheres.append(f'u.document_id=${len(params)}')
+    if categories and s.unit_category_col:
+        params.append(list(categories))
+        wheres.append(f'u.{s.unit_category_col} = ANY(${len(params)}::text[])')
+    return params, wheres, False
+
+# %% #00db6743
+@patch
+def _search_condition(self:PostgresIndexStore, q, params):
+    s = self.schema
+    q_idx = len(params) + 1
+    n_tenant = f'n.{s.tenant_col}=u.{s.tenant_col} AND ' if s.tenant_col else ''
+    n_type = f"n.{s.node_type_col}='node' AND " if s.node_type_col else ''
+    node_hit = f"""EXISTS (SELECT 1 FROM {s.nodes_table} n WHERE {n_tenant}{n_type}n.document_id=u.document_id
+        AND jsonb_exists(n.unit_ids, u.{s.unit_id_col}) AND ({s.node_tsv('n')} @@ websearch_to_tsquery('{s.lang}', ${q_idx})
+        OR word_similarity(${q_idx}, n.title) > {self.thresh}))"""
+    extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'", node_hit)
+    rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, u.text), CASE WHEN {node_hit} THEN 0.8 ELSE 0.0 END)"
+    cond, rank_sql = fts_sql(q, params, lang=s.lang, tsv_col=s.unit_tsv('u'), title_col=f'u.{s.unit_heading_col}',
+        thresh=self.thresh, extra_conds=extra, extra_rank=rank_tail)
+    return cond, rank_sql
+
+# %% #7c5951a9
+def _search_hit(r, query):
+    fname = str(r.get('filename') or f"Document {r['document_id']}")
+    cats = [r['category']] if r.get('category') else list(path_categories(fname))
+    hit = dict(unit_id=str(r['uid']), document_id=str(r['document_id']), filename=fname,
+        locator=str(r.get('locator') or ''), origin=search_origin(query, r.get('text') or '', r.get('summary') or ''),
+        score=float(r.get('score') or 0.0), snippet=' '.join(str(r.get('text') or '').split())[:280], categories=cats)
+    if 'row_id' in r: hit['row_id'] = r['row_id']
+    return hit
 
 # %% #5d6e4877
 @patch
@@ -197,28 +259,11 @@ async def search(self:PostgresIndexStore, query:str, *, categories:list[str]|Non
     document_ids:list[str]|None=None, offset:int=0, limit:int=20)->dict[str,Any]:
     "Lexical and trigram search over indexed units, boosted by PageIndex tree node hits."
     s = self.schema
-    params, wheres, empty = self._base(alias='u', kind='unit', extra_doc_ids=document_ids)
+    params, wheres, empty = self._search_scope(document_id, document_ids, categories)
     if empty: return dict(hits=[], total=0, next_offset=None)
-    if document_id is not None:
-        did = s.coerce_doc_id(document_id)
-        if did is None: return dict(hits=[], total=0, next_offset=None)
-        params.append(did)
-        wheres.append(f'u.document_id=${len(params)}')
-    if categories and s.unit_category_col:
-        params.append(list(categories))
-        wheres.append(f'u.{s.unit_category_col} = ANY(${len(params)}::text[])')
     q = str(query or '').strip()
     if q:
-        q_idx = len(params) + 1
-        n_tenant = f'n.{s.tenant_col}=u.{s.tenant_col} AND ' if s.tenant_col else ''
-        n_type = f"n.{s.node_type_col}='node' AND " if s.node_type_col else ''
-        node_hit = f"""EXISTS (SELECT 1 FROM {s.nodes_table} n WHERE {n_tenant}{n_type}n.document_id=u.document_id
-            AND jsonb_exists(n.unit_ids, u.{s.unit_id_col}) AND ({s.node_tsv('n')} @@ websearch_to_tsquery('{s.lang}', ${q_idx})
-            OR word_similarity(${q_idx}, n.title) > {self.thresh}))"""
-        extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'", node_hit)
-        rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, u.text), CASE WHEN {node_hit} THEN 0.8 ELSE 0.0 END)"
-        cond, rank_sql = fts_sql(q, params, lang=s.lang, tsv_col=s.unit_tsv('u'), title_col=f'u.{s.unit_heading_col}',
-            thresh=self.thresh, extra_conds=extra, extra_rank=rank_tail)
+        cond, rank_sql = self._search_condition(q, params)
         wheres.append(cond)
     else: rank_sql = '1.0'
     where_sql = ' AND '.join(wheres) or 'TRUE'
@@ -229,50 +274,49 @@ async def search(self:PostgresIndexStore, query:str, *, categories:list[str]|Non
         FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id WHERE {where_sql}
         ORDER BY score DESC, d.{s.doc_name_col}, u.ordinal OFFSET {int(offset)} LIMIT {int(limit)+1}"""
     rows = await pg_fetch(self.db, sql, params)
-    hits = []
-    for r in rows[:limit]:
-        fname = str(r.get('filename') or f"Document {r['document_id']}")
-        cats = [r['category']] if r.get('category') else list(path_categories(fname))
-        hit = dict(unit_id=str(r['uid']), document_id=str(r['document_id']), filename=fname,
-            locator=str(r.get('locator') or ''), origin=search_origin(q, r.get('text') or '', r.get('summary') or ''),
-            score=float(r.get('score') or 0.0), snippet=' '.join(str(r.get('text') or '').split())[:280], categories=cats)
-        if 'row_id' in r: hit['row_id'] = r['row_id']
-        hits.append(hit)
+    hits = [_search_hit(r, q) for r in rows[:limit]]
     return dict(hits=hits, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
+
+# %% #541aca9c
+def _catalog_entry(r):
+    fname = str(r.get('filename') or f"Document {r['id']}")
+    summ = str(r.get('summary') or r.get('doc_summary') or r.get('doc_category') or '')[:300]
+    item = dict(id=str(r.get('node_id') or r['id']), parent_id=None, document_id=str(r['id']), title=fname,
+        level=0, units=int(r.get('units') or 0), page_start=r.get('page_start'), page_end=r.get('page_end'),
+        key_items=list(r.get('key_items') or []), unit_ids=list(r.get('unit_ids') or []), summary=summ)
+    if r.get('doc_category'): item['category'] = r['doc_category']
+    return item
+
+# %% #daec76cf
+@patch
+async def _catalog(self:PostgresIndexStore, offset, limit):
+    s = self.schema
+    params, wheres, empty = self._base(alias='d', kind='')
+    if empty: return dict(documents=[], total=0, next_offset=None)
+    where_sql = ' AND '.join(dict.fromkeys(wheres)) or 'TRUE'
+    n_join = ['n.document_id=d.id', 'n.parent_id IS NULL']
+    if s.tenant_col: n_join.append(f'n.{s.tenant_col}=d.{s.tenant_col}')
+    if s.node_type_col: n_join.append(f"n.{s.node_type_col}='node'")
+    u_where = ['u.document_id=d.id']
+    if s.tenant_col: u_where.append(f'u.{s.tenant_col}=d.{s.tenant_col}')
+    if s.node_type_col: u_where.append(f"u.{s.node_type_col}='unit'")
+    dcat = f'd.{s.doc_category_col} AS doc_category, ' if s.doc_category_col else ''
+    dsum = f'd.{s.doc_summary_col} AS doc_summary, ' if s.doc_summary_col else ''
+    sql = f"""SELECT d.id, d.{s.doc_name_col} AS filename, {dcat}{dsum}n.{s.node_id_col} AS node_id, n.summary,
+        n.key_items, n.unit_ids, n.page_start, n.page_end,
+        (SELECT count(*) FROM {s.units_table} u WHERE {' AND '.join(u_where)}) AS units
+        FROM {s.docs_table} d LEFT JOIN {s.nodes_table} n ON {' AND '.join(n_join)}
+        WHERE {where_sql} ORDER BY d.{s.doc_name_col} OFFSET {int(offset)} LIMIT {int(limit)+1}"""
+    rows = await pg_fetch(self.db, sql, params)
+    docs = [_catalog_entry(r) for r in rows[:limit]]
+    return dict(documents=docs, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
 
 # %% #6fcb44da
 @patch
 async def outline(self:PostgresIndexStore, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict[str,Any]:
     "Return document catalog (`document_id=None`) or section outline tree for one document."
     s = self.schema
-    if document_id is None:
-        params, wheres, empty = self._base(alias='d', kind='')
-        if empty: return dict(documents=[], total=0, next_offset=None)
-        where_sql = ' AND '.join(dict.fromkeys(wheres)) or 'TRUE'
-        n_join = ['n.document_id=d.id', 'n.parent_id IS NULL']
-        if s.tenant_col: n_join.append(f'n.{s.tenant_col}=d.{s.tenant_col}')
-        if s.node_type_col: n_join.append(f"n.{s.node_type_col}='node'")
-        u_where = ['u.document_id=d.id']
-        if s.tenant_col: u_where.append(f'u.{s.tenant_col}=d.{s.tenant_col}')
-        if s.node_type_col: u_where.append(f"u.{s.node_type_col}='unit'")
-        dcat = f'd.{s.doc_category_col} AS doc_category, ' if s.doc_category_col else ''
-        dsum = f'd.{s.doc_summary_col} AS doc_summary, ' if s.doc_summary_col else ''
-        sql = f"""SELECT d.id, d.{s.doc_name_col} AS filename, {dcat}{dsum}n.{s.node_id_col} AS node_id, n.summary,
-            n.key_items, n.unit_ids, n.page_start, n.page_end,
-            (SELECT count(*) FROM {s.units_table} u WHERE {' AND '.join(u_where)}) AS units
-            FROM {s.docs_table} d LEFT JOIN {s.nodes_table} n ON {' AND '.join(n_join)}
-            WHERE {where_sql} ORDER BY d.{s.doc_name_col} OFFSET {int(offset)} LIMIT {int(limit)+1}"""
-        rows = await pg_fetch(self.db, sql, params)
-        docs = []
-        for r in rows[:limit]:
-            fname = str(r.get('filename') or f"Document {r['id']}")
-            summ = str(r.get('summary') or r.get('doc_summary') or r.get('doc_category') or '')[:300]
-            item = dict(id=str(r.get('node_id') or r['id']), parent_id=None, document_id=str(r['id']), title=fname,
-                level=0, units=int(r.get('units') or 0), page_start=r.get('page_start'), page_end=r.get('page_end'),
-                key_items=list(r.get('key_items') or []), unit_ids=list(r.get('unit_ids') or []), summary=summ)
-            if r.get('doc_category'): item['category'] = r['doc_category']
-            docs.append(item)
-        return dict(documents=docs, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
+    if document_id is None: return await self._catalog(offset, limit)
     did = s.coerce_doc_id(document_id)
     if did is None: return dict(document_id=document_id, nodes=[], total=0, next_offset=None)
     params, wheres, empty = self._base(alias='n', kind='node')
@@ -285,6 +329,36 @@ async def outline(self:PostgresIndexStore, document_id:str|None=None, *, max_dep
     nodes = [_node_dict(r, id_col=s.node_id_col, summary_limit=280) for r in rows[:limit]]
     return dict(document_id=str(document_id), nodes=nodes, total=offset + len(rows),
         next_offset=offset + limit if len(rows) > limit else None)
+
+# %% #77db2e30
+@patch
+async def _browse_documents(self:PostgresIndexStore, offset, limit):
+    s = self.schema
+    p2, w2, _ = self._base(alias='d', kind='')
+    dcat = f', d.{s.doc_category_col} AS doc_category' if s.doc_category_col else ''
+    sql2 = f"""SELECT d.id, d.{s.doc_name_col} AS filename{dcat} FROM {s.docs_table} d
+        WHERE {' AND '.join(dict.fromkeys(w2)) or 'TRUE'} ORDER BY d.{s.doc_name_col} OFFSET {int(offset)} LIMIT {int(limit)+1}"""
+    docs = await pg_fetch(self.db, sql2, p2)
+    nodes = [dict(id=str(d['id']), parent_id=None, title=str(d.get('filename') or ''), summary=str(d.get('doc_category') or ''),
+        unit_ids=[], document_id=str(d['id'])) for d in docs[:limit]]
+    return dict(nodes=nodes, total=offset + len(docs), next_offset=offset + limit if len(docs) > limit else None)
+
+# %% #006df427
+@patch
+async def _browse_units(self:PostgresIndexStore, parent_id, offset, limit):
+    s = self.schema
+    did = s.coerce_doc_id(parent_id)
+    if did is None: return dict(nodes=[], total=0, next_offset=None)
+    p3, w3, _ = self._base(alias='u', kind='unit')
+    p3.append(did)
+    w3.append(f'u.document_id=${len(p3)}')
+    sql3 = f"""SELECT u.{s.unit_id_col} AS uid, u.document_id, u.locator, u.{s.unit_heading_col} AS heading, u.summary
+        FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id WHERE {' AND '.join(w3)}
+        ORDER BY u.ordinal OFFSET {int(offset)} LIMIT {int(limit)+1}"""
+    units = await pg_fetch(self.db, sql3, p3)
+    nodes = [dict(id=str(u['uid']), parent_id=parent_id, title=str(u.get('heading') or u.get('locator') or ''),
+        summary=str(u.get('summary') or '')[:300], unit_ids=[str(u['uid'])], document_id=str(u['document_id'])) for u in units[:limit]]
+    return dict(nodes=nodes, total=offset + len(units), next_offset=offset + limit if len(units) > limit else None)
 
 # %% #1513732f
 @patch
@@ -306,37 +380,13 @@ async def browse(self:PostgresIndexStore, parent_id:str|None=None, *, offset:int
     if rows:
         nodes = [_node_dict(r, id_col=s.node_id_col) for r in rows[:limit]]
         return dict(nodes=nodes, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
-    if parent_id is None:
-        p2, w2, _ = self._base(alias='d', kind='')
-        dcat = f', d.{s.doc_category_col} AS doc_category' if s.doc_category_col else ''
-        sql2 = f"""SELECT d.id, d.{s.doc_name_col} AS filename{dcat} FROM {s.docs_table} d
-            WHERE {' AND '.join(dict.fromkeys(w2)) or 'TRUE'} ORDER BY d.{s.doc_name_col} OFFSET {int(offset)} LIMIT {int(limit)+1}"""
-        docs = await pg_fetch(self.db, sql2, p2)
-        nodes = [dict(id=str(d['id']), parent_id=None, title=str(d.get('filename') or ''), summary=str(d.get('doc_category') or ''),
-            unit_ids=[], document_id=str(d['id'])) for d in docs[:limit]]
-        return dict(nodes=nodes, total=offset + len(docs), next_offset=offset + limit if len(docs) > limit else None)
-    did = s.coerce_doc_id(parent_id)
-    if did is None: return dict(nodes=[], total=0, next_offset=None)
-    p3, w3, _ = self._base(alias='u', kind='unit')
-    p3.append(did)
-    w3.append(f'u.document_id=${len(p3)}')
-    sql3 = f"""SELECT u.{s.unit_id_col} AS uid, u.document_id, u.locator, u.{s.unit_heading_col} AS heading, u.summary
-        FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id WHERE {' AND '.join(w3)}
-        ORDER BY u.ordinal OFFSET {int(offset)} LIMIT {int(limit)+1}"""
-    units = await pg_fetch(self.db, sql3, p3)
-    nodes = [dict(id=str(u['uid']), parent_id=parent_id, title=str(u.get('heading') or u.get('locator') or ''),
-        summary=str(u.get('summary') or '')[:300], unit_ids=[str(u['uid'])], document_id=str(u['document_id'])) for u in units[:limit]]
-    return dict(nodes=nodes, total=offset + len(units), next_offset=offset + limit if len(units) > limit else None)
+    if parent_id is None: return await self._browse_documents(offset, limit)
+    return await self._browse_units(parent_id, offset, limit)
 
-# %% #b1504d13
+# %% #9a518c2f
 @patch
-async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict[str,Any]]:
-    "Read original units by ID with optional neighbor `context` and lazy `image_loader` for `mode='vision'`."
-    if not unit_ids: return []
+def _read_sql(self:PostgresIndexStore, uids, ctx, params, wheres):
     s = self.schema
-    params, wheres, empty = self._base(alias='u', kind='unit')
-    if empty: return []
-    uids, ctx = [str(x) for x in unit_ids], max(0, int(context or 0))
     row_col = f'u.{s.unit_row_id_col} AS row_id, ' if s.unit_row_id_col else ''
     cat_col = f'u.{s.unit_category_col} AS category, ' if s.unit_category_col else ''
     base_where = ' AND '.join(wheres) or 'TRUE'
@@ -359,17 +409,33 @@ async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, lim
             FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
             WHERE {base_where} AND u.{s.unit_id_col} = ANY(${len(params)}::text[])
             ORDER BY d.{s.doc_name_col}, u.ordinal"""
+    return sql
+
+# %% #5e5fddca
+def _read_unit(r, offset, limit):
+    txt = str(r.get('text') or '')
+    fname = str(r.get('filename') or f"Document {r['document_id']}")
+    cats = [r['category']] if r.get('category') else list(path_categories(fname))
+    item = dict(id=str(r['uid']), document_id=str(r['document_id']), filename=fname, ordinal=int(r.get('ordinal') or 0),
+        locator=str(r.get('locator') or ''), page=r.get('page'), heading=str(r.get('heading') or ''),
+        categories=cats, text=txt[offset:offset+limit], summary=str(r.get('summary') or ''))
+    if 'row_id' in r: item['row_id'] = r['row_id']
+    if offset + limit < len(txt): item['next_offset'] = offset + limit
+    return item
+
+# %% #b1504d13
+@patch
+async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[_Record]:
+    "Read original units by ID with optional neighbor `context` and lazy `image_loader` for `mode='vision'`."
+    if not unit_ids: return []
+    params, wheres, empty = self._base(alias='u', kind='unit')
+    if empty: return []
+    uids, ctx = [str(x) for x in unit_ids], max(0, int(context or 0))
+    sql = self._read_sql(uids, ctx, params, wheres)
     rows = await pg_fetch(self.db, sql, params)
     out = []
     for r in rows:
-        txt = str(r.get('text') or '')
-        fname = str(r.get('filename') or f"Document {r['document_id']}")
-        cats = [r['category']] if r.get('category') else list(path_categories(fname))
-        item = dict(id=str(r['uid']), document_id=str(r['document_id']), filename=fname, ordinal=int(r.get('ordinal') or 0),
-            locator=str(r.get('locator') or ''), page=r.get('page'), heading=str(r.get('heading') or ''),
-            categories=cats, text=txt[offset:offset+limit], summary=str(r.get('summary') or ''))
-        if 'row_id' in r: item['row_id'] = r['row_id']
-        if offset + limit < len(txt): item['next_offset'] = offset + limit
+        item = _read_unit(r, offset, limit)
         if include_image and self.image_loader is not None and r.get('page') is not None:
             img = self.image_loader(str(r['document_id']), int(r['page']))
             if inspect.isawaitable(img): img = await img
@@ -397,6 +463,7 @@ async def resolve_ref(self:PostgresIndexStore, reference:str, *, offset:int=0, l
         locator=str(r.get('locator') or ''), snippet=' '.join(str(r.get('text') or '').split())[:240]) for r in rows[:limit]]
     return dict(hits=hits, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
 
+# %% #7171e4bf
 @patch
 async def snapshot(self:PostgresIndexStore)->dict[str,Any]:
     "Return corpus coverage statistics, accessible documents, and a deterministic content fingerprint."
@@ -419,9 +486,25 @@ async def snapshot(self:PostgresIndexStore)->dict[str,Any]:
     return dict(total=total, readable=readable, unreadable_units=total-readable, indexed=total,
         coverage_ratio=(readable/total) if total else 0.0, accessible_documents=acc, failed_documents=0, fingerprint=fp)
 
+# %% #b8802abe
+@patch
+def _similar_condition(self:PostgresIndexStore, qi):
+    s = self.schema
+    tsq = f"plainto_tsquery('{s.lang}', ${qi})"
+    sim_name = f"word_similarity(${qi}, COALESCE(d.{s.doc_name_col}, ''))"
+    sim_sum = f"word_similarity(${qi}, COALESCE(d.{s.doc_summary_col}, ''))" if s.doc_summary_col else '0.0'
+    u_tenant = f'u.{s.tenant_col}=d.{s.tenant_col} AND ' if s.tenant_col else ''
+    u_type = f"u.{s.node_type_col}='unit' AND " if s.node_type_col else ''
+    unit_hit = f"EXISTS (SELECT 1 FROM {s.units_table} u WHERE {u_tenant}{u_type}u.document_id=d.id AND ({s.unit_tsv('u')} @@ {tsq} OR word_similarity(${qi}, u.text) > {self.thresh}))"
+    doc_rank = f"ts_rank_cd(COALESCE(d.{s.doc_tsv_col}, to_tsvector('{s.lang}', '')), {tsq})" if s.doc_tsv_col else '0.0'
+    doc_match = [f"{sim_name} > {self.thresh}", unit_hit]
+    if s.doc_summary_col: doc_match.append(f"{sim_sum} > {self.thresh}")
+    if s.doc_tsv_col: doc_match.append(f"d.{s.doc_tsv_col} @@ {tsq}")
+    return f'({doc_rank} + {sim_name} + {sim_sum})', '(' + ' OR '.join(doc_match) + ')'
+
 # %% #236490ba
 @patch
-async def find_similar(self:PostgresIndexStore, query_text:str, *, exclude_document_id:Any=None, limit:int=10)->list[dict[str,Any]]:
+async def find_similar(self:PostgresIndexStore, query_text:str, *, exclude_document_id:Any=None, limit:int=10)->list[_Record]:
     "Find near-duplicate or topically similar documents vectorlessly via FTS and `pg_trgm`."
     q = ' '.join(str(query_text or '').split())[:400]
     if not re.search(r'\w', q): return []
@@ -435,24 +518,9 @@ async def find_similar(self:PostgresIndexStore, query_text:str, *, exclude_docum
             params.append(ex)
             wheres.append(f'd.id != ${len(params)}')
     params.append(q)
-    qi = len(params)
-    tsq = f"plainto_tsquery('{s.lang}', ${qi})"
-    sim_name = f"word_similarity(${qi}, COALESCE(d.{s.doc_name_col}, ''))"
-    sim_sum = f"word_similarity(${qi}, COALESCE(d.{s.doc_summary_col}, ''))" if s.doc_summary_col else '0.0'
-    u_tenant = f'u.{s.tenant_col}=d.{s.tenant_col} AND ' if s.tenant_col else ''
-    u_type = f"u.{s.node_type_col}='unit' AND " if s.node_type_col else ''
-    unit_hit = f"EXISTS (SELECT 1 FROM {s.units_table} u WHERE {u_tenant}{u_type}u.document_id=d.id AND ({s.unit_tsv('u')} @@ {tsq} OR word_similarity(${qi}, u.text) > {self.thresh}))"
-    doc_rank = f"ts_rank_cd(COALESCE(d.{s.doc_tsv_col}, to_tsvector('{s.lang}', '')), {tsq})" if s.doc_tsv_col else '0.0'
-    doc_match = [f"{sim_name} > {self.thresh}", unit_hit]
-    if s.doc_summary_col: doc_match.append(f"{sim_sum} > {self.thresh}")
-    if s.doc_tsv_col: doc_match.append(f"d.{s.doc_tsv_col} @@ {tsq}")
-    wheres.append('(' + ' OR '.join(doc_match) + ')')
-    sql = f"""SELECT d.id, d.{s.doc_name_col} AS filename, ({doc_rank} + {sim_name} + {sim_sum}) AS score
+    rank, condition = self._similar_condition(len(params))
+    wheres.append(condition)
+    sql = f"""SELECT d.id, d.{s.doc_name_col} AS filename, {rank} AS score
         FROM {s.docs_table} d WHERE {' AND '.join(wheres)} ORDER BY score DESC, d.id DESC LIMIT {int(limit)}"""
     rows = await pg_fetch(self.db, sql, params)
     return [dict(document_id=str(r['id']), filename=str(r.get('filename') or ''), score=float(r.get('score') or 0.0)) for r in rows]
-
-@delegates(PostgresIndexStore.__init__)
-def pg_index(db:Any, **kwargs)->DocIndex:
-    "Return a `DocIndex` backed by `PostgresIndexStore`."
-    return DocIndex(PostgresIndexStore(db, **kwargs))

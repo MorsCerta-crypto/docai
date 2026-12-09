@@ -31,20 +31,16 @@ def _resolve(root:Path, path:str)->Path:
     if not p.exists(): raise CliError(f'File not found: {p}')
     return p
 
-@call_parse
-def main(
-    cmd:str, # Command: `read`, `tree`, `search`, `ask`, or `diff`
-    path:str, # Primary input document path
-    query:str='', # Search query, question, or second file path (for `diff`)
-    mode:str='text', # Processing mode: `text` or `vision`
-    model:str='', # Optional `fastllm` model name (omit for lexical/deterministic mode)
-    as_json:bool=False, # Print structured JSON output
-):
-    "Run vectorless `docai` document commands (`read`, `tree`, `search`, `ask`, `diff`) in `text` or `vision` mode."
-    check_mode(mode)
-    p = Path(path)
-    if not p.exists(): raise CliError(f'File not found: {path}')
-    llm = model or None
+# %% #5ef27b73
+def _diff_output(p, query, as_json):
+    if not query: raise CliError('`diff` requires a second file path in `query`.')
+    p2 = Path(query)
+    if not p2.exists(): raise CliError(f'File not found: {query}')
+    d = diff_docs(read_doc(p, mode='text'), read_doc(p2, mode='text'))
+    return dict(changed=d.changed, added_lines=d.added_lines, removed_lines=d.removed_lines, summary=d.summary) if as_json else d.summary
+
+# %% #9477a3a4
+def _command_output(cmd, p, query, mode, llm, as_json):
     if cmd == 'read':
         d = read_doc(p, mode=mode)
         out = dict(id=d.id, filename=d.filename, pages=d.n_pages, has_images=d.has_images, text=d.text) if as_json else d.text
@@ -59,14 +55,27 @@ def main(
         if not query: raise CliError('`ask` requires `query`.')
         ans = ask(read_doc(p, mode=mode), query, llm=llm, mode=mode)
         out = dict(question=ans.question, mode=ans.mode, text=ans.text, citations=[c.to_dict() for c in ans.citations]) if as_json else ans._repr_markdown_()
-    elif cmd == 'diff':
-        if not query: raise CliError('`diff` requires a second file path in `query`.')
-        p2 = Path(query)
-        if not p2.exists(): raise CliError(f'File not found: {query}')
-        d = diff_docs(read_doc(p, mode='text'), read_doc(p2, mode='text'))
-        out = dict(changed=d.changed, added_lines=d.added_lines, removed_lines=d.removed_lines, summary=d.summary) if as_json else d.summary
+    elif cmd == 'diff': out = _diff_output(p, query, as_json)
     else: raise CliError(f'Unknown command: {cmd!r}. Expected read, tree, search, ask, or diff.')
-    if is_cli():
+    return out
+
+# %% #ebb14f8d
+@call_parse
+def main(
+    cmd:str, # Command: `read`, `tree`, `search`, `ask`, or `diff`
+    path:str, # Primary input document path
+    query:str='', # Search query, question, or second file path (for `diff`)
+    mode:str='text', # Processing mode: `text` or `vision`
+    model:str='', # Optional `fastllm` model name (omit for lexical/deterministic mode)
+    as_json:bool=False, # Print structured JSON output
+):
+    "Run vectorless `docai` document commands (`read`, `tree`, `search`, `ask`, `diff`) in `text` or `vision` mode."
+    check_mode(mode)
+    p = Path(path)
+    if not p.exists(): raise CliError(f'File not found: {path}')
+    llm = model or None
+    out = _command_output(cmd, p, query, mode, llm, as_json)
+    if is_cli(main):
         print(json.dumps(out, indent=2, ensure_ascii=False) if isinstance(out, dict) else out)
         return 0
     return out
@@ -100,6 +109,7 @@ def create_mcp(
     return MCPServer('docai', tools=[doc_read, doc_tree, doc_search, doc_diff],
         instructions='Vectorless PageIndex document tools (read, tree, search, diff).')
 
+# %% #603910d6
 @call_parse
 def mcp_main(
     root:str='.', # Directory root exposed to MCP clients

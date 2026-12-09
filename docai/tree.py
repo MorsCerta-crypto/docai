@@ -19,9 +19,10 @@ __all__ = ['detect_heading', 'extract_refs', 'estimate_page_offset', 'verify_tre
 import json, re
 from dataclasses import dataclass
 from pathlib import Path
+from functools import partial
 from typing import Any, Callable, Protocol, runtime_checkable
 from fastcore.aio import run_sync
-from fastcore.basics import patch
+from fastcore.basics import patch, groupby
 from fastcore.foundation import L
 from fastcore.meta import delegates
 from .core import Doc, Mode, TreeNode, Unit, check_mode, estimate_tokens, norm_ws, stable_id
@@ -44,6 +45,7 @@ def detect_heading(text:str)->tuple[int,str]|None:
         if (m := _NUM_HEAD_RE.match(line)) and not line.endswith('.'): return min(4, m.group(1).count('.') + 1), line
     return None
 
+# %% #f43a21cd
 def extract_refs(text:str)->list[str]:
     "Extract deduplicated outgoing section, clause, and annex references from `text`."
     seen, out = set(), []
@@ -67,6 +69,7 @@ def _title_on_page(title:str, text:str)->bool:
     words = [w for w in re.findall(r'[\w-]+', t) if len(w) >= 3]
     return bool(words) and sum(w in h for w in words) / len(words) >= 0.6
 
+# %% #b0d9a9b4
 def estimate_page_offset(
     entries:list[dict], # ToC entries `[{level, title, page}]`
     units:list[Unit], # Ordered document units
@@ -84,6 +87,7 @@ def estimate_page_offset(
                 if -5 <= off <= 30: votes[off] = votes.get(off, 0) + 1
     return max(votes, key=votes.get) if votes else 0
 
+# %% #e88a9c80
 async def _detect_toc(doc:Doc, units:list[Unit], llm:str|Callable|None, mode:Mode, toc_pages:int=8)->list[dict]:
     if llm is None: return []
     head_units = units[:max(1, toc_pages)]
@@ -97,17 +101,30 @@ async def _detect_toc(doc:Doc, units:list[Unit], llm:str|Callable|None, mode:Mod
         if not snippet: return []
         res = await acall_llm(f'{_TOC_PROMPT}\n\n{snippet[:14000]}', llm=llm, schema=dict)
     if not isinstance(res, dict) or not res.get('has_toc'): return []
-    out = []
-    for e in res.get('entries') or []:
-        if isinstance(e, dict) and str(e.get('title') or '').strip():
-            out.append(dict(level=max(1, min(4, int(e.get('level') or 1))),
-                title=norm_ws(e['title'])[:180], page=int(e['page']) if str(e.get('page', '')).isdigit() else 1))
-    if out and mode == 'text':
-        offset = estimate_page_offset(out, units)
-        if offset:
-            for e in out: e['page'] = max(1, e['page'] + offset)
+    out = _toc_entries(res.get('entries') or [])
+    if out and mode == 'text': _align_toc(out, units)
     return out
 
+# %% #3d5e626e
+def _verify_node(n, by_page, window):
+    if n.level == 0 or n.page_start is None: return
+    u = by_page.get(n.page_start)
+    if u and _title_on_page(n.title, u.text):
+        n.verified = True
+        return
+    for delta in range(1, window + 1):
+        for cand in (n.page_start + delta, n.page_start - delta):
+            cu = by_page.get(cand)
+            if cu and _title_on_page(n.title, cu.text):
+                n.page_start = cand
+                if n.page_end is not None and n.page_end < cand: n.page_end = cand
+                if cu.id not in n.unit_ids: n.unit_ids = [cu.id, *n.unit_ids]
+                n.verified = True
+                break
+        if n.verified: break
+
+
+# %% #763d62a1
 def verify_tree(
     nodes:list[TreeNode], # Candidate tree nodes
     units:list[Unit], # Document units
@@ -116,23 +133,23 @@ def verify_tree(
 )->list[TreeNode]:
     "Verify section titles against `page_start` text, auto-correcting shifted page starts within `window`."
     by_page = {u.page or (u.ordinal + 1): u for u in units}
-    for n in nodes:
-        if n.level == 0 or n.page_start is None: continue
-        u = by_page.get(n.page_start)
-        if u and _title_on_page(n.title, u.text):
-            n.verified = True
-            continue
-        for delta in range(1, window + 1):
-            for cand in (n.page_start + delta, n.page_start - delta):
-                cu = by_page.get(cand)
-                if cu and _title_on_page(n.title, cu.text):
-                    n.page_start = cand
-                    if n.page_end is not None and n.page_end < cand: n.page_end = cand
-                    if cu.id not in n.unit_ids: n.unit_ids = [cu.id, *n.unit_ids]
-                    n.verified = True
-                    break
-            if n.verified: break
+    for n in nodes: _verify_node(n, by_page, window)
     return nodes
+
+
+# %% #f78d9033
+def _toc_entries(entries):
+    out = []
+    for e in entries:
+        if isinstance(e, dict) and str(e.get('title') or '').strip():
+            out.append(dict(level=max(1, min(4, int(e.get('level') or 1))),
+                title=norm_ws(e['title'])[:180], page=int(e['page']) if str(e.get('page', '')).isdigit() else 1))
+    return out
+
+
+def _align_toc(entries, units):
+    if offset := estimate_page_offset(entries, units):
+        for entry in entries: entry['page'] = max(1, entry['page'] + offset)
 
 # %% #bc425fbe
 def _node_pages(unit_ids:list[str], umap:dict[str,Unit])->tuple[int|None,int|None]:
@@ -148,6 +165,7 @@ def _compact_summary(n:TreeNode, kids:list[TreeNode], umap:dict[str,Unit])->str:
             if u := umap.get(uid): parts.append(u.summary or norm_ws(u.text)[:220] or (f'[image {u.locator}]' if u.image else ''))
     return '\n'.join(p for p in parts if p)[:1000]
 
+# %% #639774b8
 def split_large_nodes(
     nodes:list[TreeNode], # Tree nodes
     units:list[Unit], # Document units
@@ -176,6 +194,7 @@ def split_large_nodes(
         if n.id not in has_kids and n.unit_ids: _split(n, list(n.unit_ids))
     return out
 
+# %% #5b9a0740
 def optimize_tree(
     nodes:list[TreeNode], # Tree nodes
     *,
@@ -183,33 +202,79 @@ def optimize_tree(
     max_leaf_units:int=6, # Maximum units allowed when collapsing children into parent
 )->list[TreeNode]:
     "Collapse subtrees bottom-up when reading the parent directly is no costlier than routing through children."
-    kids = {}
-    for n in nodes: kids.setdefault(n.parent_id, []).append(n)
+    kids = groupby(nodes, lambda node: node.parent_id)
     dropped = set()
-    def _span(n:TreeNode)->list[str]:
-        uids = list(n.unit_ids)
-        for c in kids.get(n.id, []):
-            if c.id not in dropped: uids.extend(_span(c))
-        return list(dict.fromkeys(uids))
-    def _drop(n:TreeNode):
-        dropped.add(n.id)
-        for c in kids.get(n.id, []): _drop(c)
-    def _walk(n:TreeNode)->int:
-        cs = [c for c in kids.get(n.id, []) if c.id not in dropped]
-        if not cs: return max(1, len(n.unit_ids))
-        child_costs = [_walk(c) for c in cs]
-        all_uids = _span(n)
-        s_v, t_cost = max(1, len(all_uids)), routing_cost + max(child_costs)
-        if n.parent_id is not None and s_v <= t_cost and s_v <= max_leaf_units:
-            titles = [t for c in cs for t in (c.title, *c.key_items)]
-            for c in cs: _drop(c)
-            n.unit_ids = all_uids
-            n.key_items = list(dict.fromkeys(t for t in [*n.key_items, *titles] if t and t != n.title))[:16]
-            return s_v
-        return t_cost
-    for root in kids.get(None, []): _walk(root)
+
+    for root in kids.get(None, []): _optimize_subtree(root, kids, dropped, routing_cost, max_leaf_units)
     return [n for n in nodes if n.id not in dropped]
 
+# %% #eb8204ee
+def _subtree_units(n:TreeNode, kids, dropped)->list[str]:
+    uids = list(n.unit_ids)
+    for c in kids.get(n.id, []):
+        if c.id not in dropped: uids.extend(_subtree_units(c, kids, dropped))
+    return list(dict.fromkeys(uids))
+
+# %% #935025e2
+def _drop_subtree(n:TreeNode, kids, dropped):
+    dropped.add(n.id)
+    for c in kids.get(n.id, []): _drop_subtree(c, kids, dropped)
+
+# %% #b099d980
+def _optimize_subtree(n:TreeNode, kids, dropped, routing_cost, max_leaf_units)->int:
+    cs = [c for c in kids.get(n.id, []) if c.id not in dropped]
+    if not cs: return max(1, len(n.unit_ids))
+    child_costs = [_optimize_subtree(c, kids, dropped, routing_cost, max_leaf_units) for c in cs]
+    all_uids = _subtree_units(n, kids, dropped)
+    s_v, t_cost = max(1, len(all_uids)), routing_cost + max(child_costs)
+    if n.parent_id is not None and s_v <= t_cost and s_v <= max_leaf_units:
+        titles = [t for c in cs for t in (c.title, *c.key_items)]
+        for c in cs: _drop_subtree(c, kids, dropped)
+        n.unit_ids = all_uids
+        n.key_items = list(dict.fromkeys(t for t in [*n.key_items, *titles] if t and t != n.title))[:16]
+        return s_v
+    return t_cost
+
+# %% #ae5e1a81
+def _heading_nodes(root, document_id, units, page_heads):
+    all_nodes, stack, cur = [root], [(0, root)], None
+    for u in units:
+        heads = list(page_heads.get(u.page or (u.ordinal + 1), ()))
+        if not heads and u.heading: heads = [(1, u.heading)]
+        if not heads and (det := detect_heading(u.text)): heads = [det]
+        if heads:
+            lvl, htxt = heads[0]
+            while len(stack) > 1 and stack[-1][0] >= lvl: stack.pop()
+            sec = TreeNode(id=stable_id(document_id, 'sec', u.id, len(all_nodes), htxt), parent_id=stack[-1][1].id, title=htxt[:180],
+                ordinal=u.ordinal, document_id=document_id, level=lvl, key_items=[t for _, t in heads[1:] if t != htxt][:12])
+            all_nodes.append(sec)
+            stack.append((lvl, sec))
+            cur = sec
+        elif cur is None:
+            cur = TreeNode(id=stable_id(document_id, 'intro', u.id), parent_id=root.id, title='Introduction',
+                ordinal=u.ordinal, document_id=document_id, level=1)
+            all_nodes.append(cur)
+            stack.append((1, cur))
+        cur.unit_ids.append(u.id)
+    return all_nodes
+
+# %% #4976ec82
+def _finalize_nodes(root, nodes, umap):
+    children = groupby(nodes, lambda node: node.parent_id)
+    ordered = [root]
+    for n in ordered: ordered.extend(sorted(children.get(n.id, []), key=lambda c: c.ordinal))
+    for n in reversed(ordered):
+        kids = children.get(n.id, [])
+        all_uids = list(dict.fromkeys([*n.unit_ids, *[uid for c in kids for uid in c.unit_ids]]))
+        p0, p1 = _node_pages(all_uids, umap)
+        starts = [p0, *[child.page_start for child in kids]]
+        ends = [p1, *[child.page_end for child in kids]]
+        n.page_start = min((page for page in starts if page is not None), default=None)
+        n.page_end = max((page for page in ends if page is not None), default=None)
+        if not n.summary or kids: n.summary = _compact_summary(n, kids, umap)
+    return ordered
+
+# %% #8c171b95
 def build_nodes(
     document_id:str, # Owning document ID
     units:list[Unit], # Document units
@@ -231,44 +296,17 @@ def build_nodes(
         if htxt: page_heads.setdefault(int(h.get('page') or 1), []).append((max(1, min(4, int(h.get('level') or 1))), htxt))
     has_heads = bool(page_heads) or any(u.heading or detect_heading(u.text) for u in units)
     if has_heads:
-        all_nodes, stack, cur = [root], [(0, root)], None
-        for u in units:
-            heads = list(page_heads.get(u.page or (u.ordinal + 1), ()))
-            if not heads and u.heading: heads = [(1, u.heading)]
-            if not heads and (det := detect_heading(u.text)): heads = [det]
-            if heads:
-                lvl, htxt = heads[0]
-                while len(stack) > 1 and stack[-1][0] >= lvl: stack.pop()
-                sec = TreeNode(id=stable_id(document_id, 'sec', u.id, len(all_nodes), htxt), parent_id=stack[-1][1].id,
-                    title=htxt[:180], ordinal=u.ordinal, document_id=document_id, level=lvl,
-                    key_items=[t for _, t in heads[1:] if t != htxt][:12])
-                all_nodes.append(sec)
-                stack.append((lvl, sec))
-                cur = sec
-            elif cur is None:
-                cur = TreeNode(id=stable_id(document_id, 'intro', u.id), parent_id=root.id, title='Introduction',
-                    ordinal=u.ordinal, document_id=document_id, level=1)
-                all_nodes.append(cur)
-                stack.append((1, cur))
-            cur.unit_ids.append(u.id)
+        all_nodes = _heading_nodes(root, document_id, units, page_heads)
         if optimize: all_nodes = optimize_tree(all_nodes)
     else:
         root.unit_ids = [u.id for u in units]
         all_nodes = [root]
     all_nodes = split_large_nodes(all_nodes, units, max_pages=max_pages, max_tokens=max_tokens)
-    children = {}
-    for n in all_nodes: children.setdefault(n.parent_id, []).append(n)
-    ordered = [root]
-    for n in ordered: ordered.extend(sorted(children.get(n.id, []), key=lambda c: c.ordinal))
-    for n in reversed(ordered):
-        kids = children.get(n.id, [])
-        all_uids = list(dict.fromkeys([*n.unit_ids, *[uid for c in kids for uid in c.unit_ids]]))
-        p0, p1 = _node_pages(all_uids, umap)
-        n.page_start = p0 if p0 is not None else min((c.page_start for c in kids if c.page_start is not None), default=None)
-        n.page_end = p1 if p1 is not None else max((c.page_end for c in kids if c.page_end is not None), default=None)
-        if not n.summary or kids: n.summary = _compact_summary(n, kids, umap)
+    ordered = _finalize_nodes(root, all_nodes, umap)
     return L(verify_tree(ordered, units))
 
+
+# %% #40fb3406
 async def asummarize_tree(
     nodes:list[TreeNode], # Tree nodes to summarize bottom-up
     units:list[Unit], # Document units
@@ -283,30 +321,36 @@ async def asummarize_tree(
     if llm is None: return L(nodes)
     umap, kids = {u.id: u for u in units}, {}
     for n in nodes: kids.setdefault(n.parent_id, []).append(n)
-    async def _one(n:TreeNode):
-        cs = kids.get(n.id, [])
-        if not cs and len(n.unit_ids) < min_units: return
-        imgs = None
-        if cs:
-            body = '\n'.join(f'- {c.title} (pp. {c.page_start}-{c.page_end}): {c.summary}' for c in cs)
-            prompt = f'Write a concise 1-2 sentence summary for section "{n.title}" from its subsections:\n{body[:8000]}'
-        elif mode == 'vision':
-            imgs = [umap[uid].image for uid in n.unit_ids[:6] if uid in umap and umap[uid].image]
-            if not imgs:
-                body = '\n\n'.join(umap[uid].text[:2000] for uid in n.unit_ids[:6] if uid in umap)
-                if not body.strip(): return
-                prompt = f'Write a concise 1-2 sentence summary for section "{n.title}":\n{body[:8000]}'
-            else: prompt = f'Write a concise 1-2 sentence summary of section "{n.title}" shown in these page images, noting key figures, tables, or rules.'
-        else:
-            body = '\n\n'.join(umap[uid].text[:2000] for uid in n.unit_ids[:6] if uid in umap)
-            if not body.strip(): return
-            prompt = f'Write a concise 1-2 sentence summary for section "{n.title}":\n{body[:8000]}'
-        txt = await acall_llm(prompt, llm=llm, images=imgs)
-        if isinstance(txt, str) and txt.strip(): n.summary = norm_ws(txt)[:500]
     by_lvl = {}
     for n in nodes: by_lvl.setdefault(n.level, []).append(n)
-    for lvl in sorted(by_lvl, reverse=True): await amap_llm(_one, by_lvl[lvl], concurrency=concurrency)
+    one = partial(_summarize_node, umap=umap, kids=kids, llm=llm, mode=mode, min_units=min_units)
+    for lvl in sorted(by_lvl, reverse=True): await amap_llm(one, by_lvl[lvl], concurrency=concurrency)
     return L(nodes)
+
+
+# %% #55990e17
+def _summary_text(n, umap):
+    body = '\n\n'.join(umap[uid].text[:2000] for uid in n.unit_ids[:6] if uid in umap)
+    if not body.strip(): return
+    return f'Write a concise 1-2 sentence summary for section "{n.title}":\n{body[:8000]}'
+
+# %% #91f0f5e1
+async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units):
+    cs = kids.get(n.id, [])
+    if not cs and len(n.unit_ids) < min_units: return
+    imgs = None
+    if cs:
+        body = '\n'.join(f'- {c.title} (pp. {c.page_start}-{c.page_end}): {c.summary}' for c in cs)
+        prompt = f'Write a concise 1-2 sentence summary for section "{n.title}" from its subsections:\n{body[:8000]}'
+    elif mode == 'vision':
+        imgs = [umap[uid].image for uid in n.unit_ids[:6] if uid in umap and umap[uid].image]
+        if not imgs: prompt = _summary_text(n, umap)
+        else: prompt = f'Write a concise 1-2 sentence summary of section "{n.title}" shown in these page images, noting key figures, tables, or rules.'
+    else: prompt = _summary_text(n, umap)
+    if not prompt: return
+    txt = await acall_llm(prompt, llm=llm, images=imgs)
+    if isinstance(txt, str) and txt.strip(): n.summary = norm_ws(txt)[:500]
+
 
 # %% #37640070
 @dataclass
@@ -331,27 +375,34 @@ class DocTree:
 
     def _repr_markdown_(self)->str: return self.to_markdown()
 
-    def to_dict(self)->dict[str,Any]:
-        return dict(document_id=self.document_id, filename=self.filename, mode=self.mode,
-            nodes=[n.to_dict() for n in self.nodes], units=[u.to_dict(include_image=False) for u in self.units])
+# %% #7c349a3d
+@patch
+def to_dict(self:DocTree)->dict[str,Any]:
+    return dict(document_id=self.document_id, filename=self.filename, mode=self.mode,
+        nodes=[n.to_dict() for n in self.nodes], units=[u.to_dict(include_image=False) for u in self.units])
 
-    @classmethod
-    def from_dict(cls, d:dict[str,Any])->'DocTree':
-        nodes = L(TreeNode.from_dict(x) for x in d.get('nodes') or [])
-        units = L(Unit(**{k: v for k, v in u.items() if k != 'image'}) for u in d.get('units') or [])
-        return cls(document_id=d['document_id'], filename=d.get('filename', ''), nodes=nodes, units=units, mode=d.get('mode', 'text'))
+# %% #15b1dbbd
+@patch(cls_method=True)
+def from_dict(cls:DocTree, d:dict[str,Any])->'DocTree':
+    nodes = L(TreeNode.from_dict(x) for x in d.get('nodes') or [])
+    units = L(Unit(**{k: v for k, v in u.items() if k != 'image'}) for u in d.get('units') or [])
+    return cls(document_id=d['document_id'], filename=d.get('filename', ''), nodes=nodes, units=units, mode=d.get('mode', 'text'))
 
-    def save(self, path:str|Path)->Path:
-        "Save this PageIndex tree as a portable JSON file."
-        p = Path(path)
-        p.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False))
-        return p
+# %% #23ae06d7
+@patch
+def save(self:DocTree, path:str|Path)->Path:
+    "Save this PageIndex tree as a portable JSON file."
+    p = Path(path)
+    p.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False))
+    return p
 
-    @classmethod
-    def load(cls, path:str|Path)->'DocTree':
-        "Load a `DocTree` previously saved with `save`."
-        return cls.from_dict(json.loads(Path(path).read_text()))
+# %% #fa36ddb9
+@patch(cls_method=True)
+def load(cls:DocTree, path:str|Path)->'DocTree':
+    "Load a `DocTree` previously saved with `save`."
+    return cls.from_dict(json.loads(Path(path).read_text()))
 
+# %% #eb4ede5a
 async def abuild_tree(
     doc:Doc|str|Path|bytes, # Document (or path/bytes) to index
     *,
@@ -373,15 +424,16 @@ async def abuild_tree(
     if not headings and llm is not None: headings = await _detect_toc(d, units, llm, mode, toc_pages=toc_pages)
     nodes = build_nodes(d.id, units, title=d.filename or d.id, headings=headings,
         max_pages=max_pages, max_tokens=max_tokens, optimize=optimize)
-    if summarize and llm is not None:
-        nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency)
+    if summarize and llm is not None: nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency)
     return DocTree(document_id=d.id, filename=d.filename or d.id, nodes=nodes, units=units, mode=mode)
 
+# %% #8af7eedf
 @delegates(abuild_tree)
 def build_tree(doc:Doc|str|Path|bytes, **kwargs)->DocTree:
     "Synchronous wrapper around `abuild_tree`."
     return run_sync(abuild_tree(doc, **kwargs))
 
+# %% #89a57d2c
 @patch
 @delegates(build_tree)
 def tree(self:Doc, **kwargs)->DocTree:
@@ -398,6 +450,7 @@ class IndexStore(Protocol):
     async def resolve_ref(self, reference:str, *, offset:int=0, limit:int=10)->dict: ...
     async def snapshot(self)->dict: ...
 
+# %% #8ee67ced
 class MemoryIndexStore:
     "In-memory `IndexStore` over one or more `DocTree` objects."
     def __init__(self, units:list[Unit], nodes:list[TreeNode], documents:list[dict]|None=None):
@@ -407,61 +460,72 @@ class MemoryIndexStore:
         for u in self.units: self._by_doc.setdefault(u.document_id, []).append(u)
         for seq in self._by_doc.values(): seq.sort(key=lambda u: u.ordinal)
 
-    async def outline(self, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict:
-        if document_id is None:
-            roots = sorted((n for n in self.nodes if n.parent_id is None), key=lambda n: (n.title, n.document_id))
-            items = [n.to_dict() | dict(units=len(self._by_doc.get(n.document_id, []))) for n in roots[offset:offset+limit]]
-            return dict(documents=items, total=len(roots), next_offset=offset+limit if offset+limit < len(roots) else None)
-        rows = [n for n in self.nodes if n.document_id == document_id and n.level <= max_depth]
-        return dict(document_id=document_id, nodes=[n.to_dict() for n in rows[offset:offset+limit]],
-            total=len(rows), next_offset=offset+limit if offset+limit < len(rows) else None)
+# %% #c2ac0efd
+@patch
+async def outline(self:MemoryIndexStore, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict:
+    if document_id is None:
+        roots = sorted((n for n in self.nodes if n.parent_id is None), key=lambda n: (n.title, n.document_id))
+        items = [n.to_dict() | dict(units=len(self._by_doc.get(n.document_id, []))) for n in roots[offset:offset+limit]]
+        return dict(documents=items, total=len(roots), next_offset=offset+limit if offset+limit < len(roots) else None)
+    rows = [n for n in self.nodes if n.document_id == document_id and n.level <= max_depth]
+    return dict(document_id=document_id, nodes=[n.to_dict() for n in rows[offset:offset+limit]],
+        total=len(rows), next_offset=offset+limit if offset+limit < len(rows) else None)
 
-    async def browse(self, parent_id:str|None=None, *, offset:int=0, limit:int=20)->dict:
-        kids = sorted((n for n in self.nodes if n.parent_id == parent_id), key=lambda n: (n.document_id, n.ordinal))
-        return dict(nodes=[n.to_dict() for n in kids[offset:offset+limit]], total=len(kids),
-            next_offset=offset+limit if offset+limit < len(kids) else None)
+# %% #a65df96c
+@patch
+async def browse(self:MemoryIndexStore, parent_id:str|None=None, *, offset:int=0, limit:int=20)->dict:
+    kids = sorted((n for n in self.nodes if n.parent_id == parent_id), key=lambda n: (n.document_id, n.ordinal))
+    return dict(nodes=[n.to_dict() for n in kids[offset:offset+limit]], total=len(kids),
+        next_offset=offset+limit if offset+limit < len(kids) else None)
 
-    async def read(self, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict]:
-        ids, seen = [], set()
-        for uid in unit_ids or []:
-            u = self._umap.get(uid)
-            if not u: continue
-            seq = self._by_doc.get(u.document_id, []) if context > 0 else [u]
-            pos = next((i for i, x in enumerate(seq) if x.id == uid), 0)
-            win = seq[max(0, pos - context):min(len(seq), pos + context + 1)] if context > 0 else [u]
-            for x in win:
-                if x.id not in seen:
-                    seen.add(x.id)
-                    ids.append(x.id)
-        out = []
-        for uid in ids:
-            u = self._umap[uid]
-            d = u.to_dict(include_image=include_image)
-            d['text'] = u.text[offset:offset+limit]
-            if offset + limit < len(u.text): d['next_offset'] = offset + limit
-            out.append(d)
-        return out
+# %% #b584ae8f
+@patch
+async def read(self:MemoryIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict]:
+    ids, seen = [], set()
+    for uid in unit_ids or []:
+        u = self._umap.get(uid)
+        if not u: continue
+        seq = self._by_doc.get(u.document_id, []) if context > 0 else [u]
+        pos = next((i for i, x in enumerate(seq) if x.id == uid), 0)
+        win = seq[max(0, pos - context):min(len(seq), pos + context + 1)] if context > 0 else [u]
+        for x in win:
+            if x.id not in seen:
+                seen.add(x.id)
+                ids.append(x.id)
+    out = []
+    for uid in ids:
+        u = self._umap[uid]
+        d = u.to_dict(include_image=include_image)
+        d['text'] = u.text[offset:offset+limit]
+        if offset + limit < len(u.text): d['next_offset'] = offset + limit
+        out.append(d)
+    return out
 
-    async def resolve_ref(self, reference:str, *, offset:int=0, limit:int=10)->dict:
-        ref_n = re.sub(r'[^a-z0-9]+', '', str(reference or '').casefold())
-        matches = []
-        for u in self.units:
-            fn_n = re.sub(r'[^a-z0-9]+', '', u.filename.casefold())
-            hd_n = re.sub(r'[^a-z0-9]+', '', u.heading.casefold())
-            hit = ref_n and (ref_n in fn_n or ref_n in hd_n or any(ref_n in re.sub(r'[^a-z0-9]+', '', r.casefold()) for r in u.references))
-            if hit:
-                matches.append(dict(unit_id=u.id, document_id=u.document_id, filename=u.filename,
-                    locator=u.locator, snippet=norm_ws(u.text)[:240]))
-        return dict(hits=matches[offset:offset+limit], total=len(matches),
-            next_offset=offset+limit if offset+limit < len(matches) else None)
+# %% #8d05612b
+@patch
+async def resolve_ref(self:MemoryIndexStore, reference:str, *, offset:int=0, limit:int=10)->dict:
+    ref_n = re.sub(r'[^a-z0-9]+', '', str(reference or '').casefold())
+    matches = []
+    for u in self.units:
+        fn_n = re.sub(r'[^a-z0-9]+', '', u.filename.casefold())
+        hd_n = re.sub(r'[^a-z0-9]+', '', u.heading.casefold())
+        hit = ref_n and (ref_n in fn_n or ref_n in hd_n or any(ref_n in re.sub(r'[^a-z0-9]+', '', r.casefold()) for r in u.references))
+        if hit:
+            matches.append(dict(unit_id=u.id, document_id=u.document_id, filename=u.filename,
+                locator=u.locator, snippet=norm_ws(u.text)[:240]))
+    return dict(hits=matches[offset:offset+limit], total=len(matches),
+        next_offset=offset+limit if offset+limit < len(matches) else None)
 
-    async def snapshot(self)->dict:
-        readable, total = sum(u.read_status in ('readable', 'vision_only') for u in self.units), len(self.units)
-        docs = self.documents or [dict(id=d, filename=seq[0].filename) for d, seq in self._by_doc.items()]
-        fp = stable_id(*sorted(f'{u.document_id}:{u.version_id}:{u.id}' for u in self.units))
-        return dict(total=total, readable=readable, unreadable_units=total-readable, indexed=total,
-            coverage_ratio=(readable/total) if total else 0.0, accessible_documents=docs, fingerprint=fp)
+# %% #7bd0fa7b
+@patch
+async def snapshot(self:MemoryIndexStore)->dict:
+    readable, total = sum(u.read_status in ('readable', 'vision_only') for u in self.units), len(self.units)
+    docs = self.documents or [dict(id=d, filename=seq[0].filename) for d, seq in self._by_doc.items()]
+    fp = stable_id(*sorted(f'{u.document_id}:{u.version_id}:{u.id}' for u in self.units))
+    return dict(total=total, readable=readable, unreadable_units=total-readable, indexed=total,
+        coverage_ratio=(readable/total) if total else 0.0, accessible_documents=docs, fingerprint=fp)
 
+# %% #f3fbe508
 class DocIndex:
     "High-level facade over any `IndexStore` for multi-document PageIndex navigation."
     def __init__(self, store:IndexStore): self.store = store
@@ -482,6 +546,7 @@ class DocIndex:
         docs = [dict(id=t.document_id, filename=t.filename, mode=t.mode) for t in trees]
         return cls(MemoryIndexStore(units, nodes, docs))
 
+# %% #2f9671cf
 async def abuild_index(
     docs:list[Doc|DocTree|str|Path|bytes], # Documents or pre-built trees
     *,
@@ -501,6 +566,7 @@ async def abuild_index(
             max_tokens=max_tokens, optimize=optimize, summarize=summarize))
     return DocIndex.from_trees(trees)
 
+# %% #7c9cbcf2
 @delegates(abuild_index)
 def build_index(docs:list, **kwargs)->DocIndex:
     "Synchronous wrapper around `abuild_index`."

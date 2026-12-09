@@ -3,7 +3,7 @@ from pathlib import Path
 import docai
 
 ORDER = ['core', 'read', 'llm', 'tree', 'search', 'ground', 'extract', 'diff', 'office', 'review', 'cli', 'pg']
-FORBIDDEN_IMPORTS = {'boto3', 'httpx', 'sentence_transformers', 'docx', 'openpyxl', 'pandas'}
+FORBIDDEN_IMPORTS = {'boto3', 'sentence_transformers', 'docx', 'openpyxl', 'pandas'}
 FORBIDDEN_WORDS = ('EmbeddingConfig', 'BedrockTitan', 'XbergEmbeddingAdapter', 'eu_providers', 'SentenceTransformer')
 
 
@@ -34,8 +34,8 @@ def test_vectorless_and_no_legacy_symbols():
 
 def test_dual_mode_contract():
     for fn in (docai.aread_doc, docai.abuild_tree, docai.asummarize_tree, docai.abuild_index,
-               docai.atree_search, docai.aask, docai.aextract_grounded, docai.aextract,
-               docai.aclassify, docai.asplit_doc, docai.arun_question, docai.arun_checklist):
+        docai.atree_search, docai.aask, docai.aextract_grounded, docai.aextract,
+        docai.aclassify, docai.aclassify_pages, docai.asplit_doc, docai.arun_question, docai.arun_checklist):
         sig = inspect.signature(fn)
         assert 'mode' in sig.parameters, f'{fn.__name__} missing `mode` parameter'
         assert sig.parameters['mode'].default == 'text', f'{fn.__name__} `mode` should default to "text"'
