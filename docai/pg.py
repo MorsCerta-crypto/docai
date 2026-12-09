@@ -367,7 +367,7 @@ async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, lim
         cats = [r['category']] if r.get('category') else list(path_categories(fname))
         item = dict(id=str(r['uid']), document_id=str(r['document_id']), filename=fname, ordinal=int(r.get('ordinal') or 0),
             locator=str(r.get('locator') or ''), page=r.get('page'), heading=str(r.get('heading') or ''),
-            categories=cats, text=txt[offset:offset+limit], summary=str(r.get('summary') or ''))
+            categories=cats, offset=offset, text=txt[offset:offset+limit], summary=str(r.get('summary') or ''))
         if 'row_id' in r: item['row_id'] = r['row_id']
         if offset + limit < len(txt): item['next_offset'] = offset + limit
         if include_image and self.image_loader is not None and r.get('page') is not None:

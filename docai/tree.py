@@ -437,7 +437,7 @@ class MemoryIndexStore:
         for uid in ids:
             u = self._umap[uid]
             d = u.to_dict(include_image=include_image)
-            d['text'] = u.text[offset:offset+limit]
+            d.update(offset=offset, text=u.text[offset:offset+limit])
             if offset + limit < len(u.text): d['next_offset'] = offset + limit
             out.append(d)
         return out
