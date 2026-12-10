@@ -8,7 +8,7 @@
 
 Every reading, indexing, search, extraction, and review call lets you pick `mode="text"` (native text and structure) or `mode="vision"` (rendered page images sent straight to a multimodal LLM, no OCR required)."""
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 from .core import *
 from .read import *
