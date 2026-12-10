@@ -33,5 +33,3 @@ jobs:
         env:
           UV_INDEX_EASE_USERNAME: oauth2accesstoken
           UV_INDEX_EASE_PASSWORD: ${{ steps.auth.outputs.access_token }}
-        with:
-          rust: 'true'

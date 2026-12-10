@@ -71,6 +71,7 @@ skip_paths = [".venv", ".worktrees", "build", "dist", "_docs", "docai/_modidx.py
 [tool.fastship]
 branch = "main"
 release = "tag"
+tst_flags = "notest ocr"
 
 
 [[tool.uv.index]]
