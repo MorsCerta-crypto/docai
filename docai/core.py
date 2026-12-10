@@ -168,9 +168,11 @@ class Doc:
 def to_units(self:Doc, version_id:str='v1', categories:list[str]|None=None)->L:
     "Convert pages into addressable `Unit` records preserving locators and page images."
     cats = list(categories) if categories else list(self.categories)
-    return L(Unit(id=stable_id(self.id, version_id, idx, p.locator), document_id=self.id, ordinal=idx, locator=p.locator,
-        text=p.text, filename=self.filename, page=p.number, version_id=version_id, read_status=p.status, heading=p.heading,
-        categories=list(cats), image=p.image, metadata=dict(p.metadata)) for idx, p in enumerate(self.pages))
+    plain_text = self.mime_type == 'text/plain' and len(self.pages) == 1
+    return L(Unit(id=stable_id(self.id, version_id, idx, p.locator), document_id=self.id, ordinal=idx,
+        locator='Text' if plain_text else p.locator, text=p.text, filename=self.filename, page=None if plain_text else p.number,
+        version_id=version_id, read_status=p.status, heading=p.heading, categories=list(cats),
+        image=p.image, metadata=dict(p.metadata)) for idx, p in enumerate(self.pages))
 
 # %% #db45ec5d
 @patch(cls_method=True)

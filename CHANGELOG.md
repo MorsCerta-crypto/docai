@@ -2,6 +2,10 @@
 
 <!-- do not remove -->
 
+## 1.1.1
+
+- Use `docai.ground.field_matches` on indexed units to extract named regex groups with the source quote and character offsets in the original text. A single plain-text input has a text locator. PDF units retain their physical page number.
+
 ## 1.0.2
 
 - Replaced direct git URL for `oxl` in `[project.optional-dependencies].office` with standard PEP 508 requirement `oxl>=0.1.0` (retaining `[tool.uv.sources]` for standalone development) so index-installed wheels resolve cleanly under `uv`.
