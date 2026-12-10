@@ -85,31 +85,10 @@ def _col_letter(n:int)->str:
 # %% #b81cff55
 def _empty_multi_sheet_xlsx(names:list[str])->bytes:
     from oxl import Workbook
-    base = Workbook.new().to_bytes()
-    if len(names) == 1 and names[0] == 'Sheet1': return base
-    s_ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
-    r_ns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
-    pr_ns = 'http://schemas.openxmlformats.org/package/2006/relationships'
-    ct_ns = 'http://schemas.openxmlformats.org/package/2006/content-types'
-    sheets_xml = ''.join(f'<sheet name="{nm}" sheetId="{i}" r:id="rId{i+1}"/>' for i, nm in enumerate(names, 1))
-    wb_xml = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="{s_ns}" xmlns:r="{r_ns}"><sheets>{sheets_xml}</sheets></workbook>'
-    rels = [f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>']
-    rels += [f'<Relationship Id="rId{i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(names) + 1)]
-    wb_rels = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{pr_ns}">{"".join(rels)}</Relationships>'
-    overrides = ['<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
-        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>']
-    overrides += [f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' for i in range(1, len(names) + 1)]
-    ct_xml = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="{ct_ns}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{"".join(overrides)}</Types>'
-    empty_sh = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{s_ns}"><sheetData/></worksheet>'
-    buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(base)) as src_z, zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as dst_z:
-        dst_z.writestr('[Content_Types].xml', ct_xml)
-        dst_z.writestr('_rels/.rels', src_z.read('_rels/.rels'))
-        dst_z.writestr('xl/styles.xml', src_z.read('xl/styles.xml'))
-        dst_z.writestr('xl/workbook.xml', wb_xml)
-        dst_z.writestr('xl/_rels/workbook.xml.rels', wb_rels)
-        for i in range(1, len(names) + 1): dst_z.writestr(f'xl/worksheets/sheet{i}.xml', empty_sh)
-    return buf.getvalue()
+    wb = Workbook.new()
+    wb.rename_sheet(wb.sheets[0], names[0])
+    for name in names[1:]: wb.add_sheet(name)
+    return wb.to_bytes()
 
 # %% #bc508234
 def render_xlsx(

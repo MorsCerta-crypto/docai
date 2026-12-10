@@ -7,6 +7,7 @@ name: Release
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
@@ -22,7 +23,17 @@ jobs:
           version: '0.13.10'
           python-version: '3.13'
           enable-cache: false
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ci-package-reader@${{ vars.GCP_ARTIFACTS_PROJECT }}.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
       - run: uv build --python 3.13 --no-sources
+        env:
+          UV_INDEX_EASE_USERNAME: oauth2accesstoken
+          UV_INDEX_EASE_PASSWORD: ${{ steps.auth.outputs.access_token }}
       - name: Create GitHub Release
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
