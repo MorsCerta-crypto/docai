@@ -2,6 +2,15 @@
 
 <!-- do not remove -->
 
+## 1.1.3
+
+- Preserve every physical PDF page, including blank and scanned pages, so late pages in long documents remain searchable and addressable.
+- Load page images on demand and cache them by original revision, physical page and render settings. `max_pages` now limits preloaded images; its default of `0` leaves images unloaded.
+- Apply document restrictions consistently to in-memory and PostgreSQL search and navigation. Remove the empty-search fallback, keep neighboring pages within the same revision, and check original-image access again when cached images are reopened.
+- Include the original revision in unit and source identities. Image-loader callbacks now receive `version_id`; stored sources without an original revision remain unresolved.
+- Generate all 14 library modules from notebooks, show code export flags explicitly, and include all 15 notebooks and document fixtures in the source distribution.
+
+
 ## 1.1.1
 
 - Use `docai.ground.field_matches` on indexed units to extract named regex groups with the source quote and character offsets in the original text. A single plain-text input has a text locator. PDF units retain their physical page number.
