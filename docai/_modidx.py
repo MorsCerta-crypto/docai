@@ -360,4 +360,5 @@ docs = { 'Docs': [ 'docai.core',
             'docai.office',
             'docai.review',
             'docai.cli',
-            'docai.pg']}
+            'docai.pg',
+            'docai.skill']}

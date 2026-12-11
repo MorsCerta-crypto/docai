@@ -45,6 +45,12 @@ assert '5%' in ans.text
 tree
 ```
 
+- `[279c1cdb]` **master\_agreement.pdf** (pp. 1-3): 1. Scope: \#\# 1. Scope Supply and installation of industrial inverters. 2. Liquidated Damages: \#\# 2. Liquidated Damages Delay damages are 0.2
+  
+  - `[f4f5ce42]` **1. Scope** (p. 1): \#\# 1. Scope Supply and installation of industrial inverters.
+  - `[c33bc8b1]` **2. Liquidated Damages** (p. 2): \#\# 2. Liquidated Damages Delay damages are 0.2% per working day, capped at 5% of net price. See Annex B.
+  - `[f336f3fe]` **Annex B** (p. 3): \#\# Annex B Working days exclude Sundays and public holidays.
+
 Pass `mode="vision"` with a multimodal `llm` (either a `python-fastllm` model name or any sync/async callable) to inspect rendered PDF page images directly:
 
 ```python
@@ -55,13 +61,14 @@ answer = pdf.ask("What fire-rating applies to Zone B?", llm="claude-sonnet-4-6",
 
 ## Architecture (numbered notebooks)
 
-`docai` is built with `fastship` from 11 literate notebooks with strictly ascending dependencies (`00_core` has zero internal imports; each later notebook only imports earlier ones):
+`docai` is built with `fastship` from 14 library notebooks. Runtime module imports follow the notebook order (`00_core` has no internal imports):
 
 | Notebook | Module | Purpose |
 |--- |--- |--- |
 | `00_core.ipynb` | `docai.core` | `Mode`, [`Page`](https://MorsCerta-crypto.github.io/docai/core.html#page), [`Doc`](https://MorsCerta-crypto.github.io/docai/core.html#doc), [`Unit`](https://MorsCerta-crypto.github.io/docai/core.html#unit), [`TreeNode`](https://MorsCerta-crypto.github.io/docai/core.html#treenode), [`Source`](https://MorsCerta-crypto.github.io/docai/core.html#source), [`Quote`](https://MorsCerta-crypto.github.io/docai/core.html#quote), helpers |
 | `01_read.ipynb` | `docai.read` | [`read_doc`](https://MorsCerta-crypto.github.io/docai/read.html#read_doc) (`xberg`, native `oxl`/`oxml`), [`inspect_archive`](https://MorsCerta-crypto.github.io/docai/read.html#inspect_archive), PDF vision rendering |
 | `02_llm.ipynb` | `docai.llm` | Callable-first \+ `python-fastllm` bridge for text, schemas, and page images |
+| `02a_index.ipynb` | `docai.index` | Document permissions, package navigation, and sources at their original revisions |
 | `03_tree.ipynb` | `docai.tree` | PageIndex trees (`text`/`vision`): ToC \+ offset detection, verification, splitting, JSON persistence |
 | `04_search.ipynb` | `docai.search` | Vectorless Okapi BM25, dual-mode [`tree_search`](https://MorsCerta-crypto.github.io/docai/search.html#tree_search), cross-references, [`ask`](https://MorsCerta-crypto.github.io/docai/search.html#ask) |
 | `05_ground.ipynb` | `docai.ground` | Exact/fuzzy quote verification, auto-retry grounded extraction, page reconciliation |
@@ -70,7 +77,9 @@ answer = pdf.ask("What fire-rating applies to Zone B?", llm="claude-sonnet-4-6",
 | `08_office.ipynb` | `docai.office` | OOXML checks, [`render_docx`](https://MorsCerta-crypto.github.io/docai/office.html#render_docx) (`oxml`/`mdhtml2docx`), [`render_xlsx`](https://MorsCerta-crypto.github.io/docai/office.html#render_xlsx) (`oxl`), [`render_pdf`](https://MorsCerta-crypto.github.io/docai/office.html#render_pdf), form fill |
 | `09_review.ipynb` | `docai.review` | Multi-step checklist reviews (`text`/`vision`, German BGB/VOB &amp; FIDIC templates), register &amp; precedence |
 | `10_cli.ipynb` | `docai.cli` | `fastcore.script` CLI (`docai`) and `mcpmini` MCP server (`docai-mcp`) |
+| `11_pg.ipynb` | `docai.pg` | PostgreSQL navigation, lexical search, permissions, and source revisions |
+| `12_skill.ipynb` | `docai.skill` | Pyskill guidance exported as the module docstring |
 
 ## LLM skill &amp; documentation
 
-`docai` ships a hand-written pyskill in `docai/skill.py` (`doc(docai.skill)`) and publishes full documentation and `llms.txt` via `fastship` (`ship-docs`).
+`docai` exports its pyskill guidance from `12_skill.ipynb` into `docai.skill` (`doc(docai.skill)`) and publishes full documentation and `llms.txt` via `fastship` (`ship-docs`).
