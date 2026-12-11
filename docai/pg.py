@@ -15,7 +15,7 @@ __all__ = ['or_tsquery_str', 'fts_sql', 'german_fts_sql', 'adapt_pg_sql', 'pg_fe
            'pg_index']
 
 # %% #2dfdbef8
-import inspect, re
+import json, re
 from dataclasses import dataclass
 from typing import Any, Callable
 from fastcore.basics import patch
@@ -23,6 +23,7 @@ from fastcore.meta import delegates
 from .core import path_categories, stable_id
 from .search import search_origin
 from .tree import DocIndex
+from .read import aload_page_image
 
 _Record = dict[str, Any]
 _Where = list[str]
@@ -101,6 +102,8 @@ class PgSchema:
     node_type_col:str='' # Discriminator (`'unit'` vs `'node'`) for single-table schemas
     unit_heading_col:str='heading' # Unit heading/title column
     unit_page_col:str='page' # Unit physical page number column
+    unit_version_col:str='' # Optional immutable original revision on each unit; empty yields unresolved sources
+    unit_metadata_col:str='' # Optional JSON metadata including the separate parser version
     unit_row_id_col:str='' # Optional integer primary key column exposed as `row_id`
     unit_category_col:str='category' # Optional unit category column
     doc_name_col:str='filename' # Document display filename column
@@ -161,11 +164,15 @@ def coerce_doc_ids(self:PgSchema, doc_ids:list|tuple|set)->list:
 def doc_id_array_cast(self:PgSchema)->str: return '::integer[]' if self.doc_id_cast == 'int' else '::text[]'
 
 # %% #16cca9dc
+def _json_value(value, default):
+    if not value: return default
+    return json.loads(value) if isinstance(value, str) else value
+
 def _node_dict(r:dict, *, id_col:str='id', summary_limit:int=320)->dict[str,Any]:
     return dict(id=str(r.get(id_col) or r.get('id') or ''), parent_id=r.get('parent_id'), title=str(r.get('title') or ''),
         level=int(r.get('level') or 0), page_start=r.get('page_start'), page_end=r.get('page_end'),
-        key_items=list(r.get('key_items') or []), summary=str(r.get('summary') or '')[:summary_limit],
-        unit_ids=list(r.get('unit_ids') or []), document_id=str(r.get('document_id') or ''))
+        key_items=_json_value(r.get('key_items'), []), summary=str(r.get('summary') or '')[:summary_limit],
+        unit_ids=_json_value(r.get('unit_ids'), []), document_id=str(r.get('document_id') or ''))
 
 # %% #4b285fc8
 class PostgresIndexStore:
@@ -185,6 +192,14 @@ class PostgresIndexStore:
         self.scope_where, self.scope_params = scope_where.strip(), list(scope_params)
         self.document_ids = list(document_ids) if document_ids is not None else None
         self.image_loader, self.thresh = image_loader, thresh
+
+    def restrict(self, document_ids:list)->'PostgresIndexStore':
+        ids = self.schema.coerce_doc_ids(document_ids)
+        if self.document_ids is not None:
+            allowed = set(self.schema.coerce_doc_ids(self.document_ids))
+            ids = [did for did in ids if did in allowed]
+        return type(self)(self.db, schema=self.schema, scope_where=self.scope_where, scope_params=self.scope_params,
+            document_ids=ids, image_loader=self.image_loader, thresh=self.thresh)
 
 # %% #36053284
 @patch
@@ -283,7 +298,7 @@ def _catalog_entry(r):
     summ = str(r.get('summary') or r.get('doc_summary') or r.get('doc_category') or '')[:300]
     item = dict(id=str(r.get('node_id') or r['id']), parent_id=None, document_id=str(r['id']), title=fname,
         level=0, units=int(r.get('units') or 0), page_start=r.get('page_start'), page_end=r.get('page_end'),
-        key_items=list(r.get('key_items') or []), unit_ids=list(r.get('unit_ids') or []), summary=summ)
+        key_items=_json_value(r.get('key_items'), []), unit_ids=_json_value(r.get('unit_ids'), []), summary=summ)
     if r.get('doc_category'): item['category'] = r['doc_category']
     return item
 
@@ -334,7 +349,8 @@ async def outline(self:PostgresIndexStore, document_id:str|None=None, *, max_dep
 @patch
 async def _browse_documents(self:PostgresIndexStore, offset, limit):
     s = self.schema
-    p2, w2, _ = self._base(alias='d', kind='')
+    p2, w2, empty = self._base(alias='d', kind='')
+    if empty: return dict(nodes=[], total=0, next_offset=None)
     dcat = f', d.{s.doc_category_col} AS doc_category' if s.doc_category_col else ''
     sql2 = f"""SELECT d.id, d.{s.doc_name_col} AS filename{dcat} FROM {s.docs_table} d
         WHERE {' AND '.join(dict.fromkeys(w2)) or 'TRUE'} ORDER BY d.{s.doc_name_col} OFFSET {int(offset)} LIMIT {int(limit)+1}"""
@@ -349,7 +365,8 @@ async def _browse_units(self:PostgresIndexStore, parent_id, offset, limit):
     s = self.schema
     did = s.coerce_doc_id(parent_id)
     if did is None: return dict(nodes=[], total=0, next_offset=None)
-    p3, w3, _ = self._base(alias='u', kind='unit')
+    p3, w3, empty = self._base(alias='u', kind='unit')
+    if empty: return dict(nodes=[], total=0, next_offset=None)
     p3.append(did)
     w3.append(f'u.document_id=${len(p3)}')
     sql3 = f"""SELECT u.{s.unit_id_col} AS uid, u.document_id, u.locator, u.{s.unit_heading_col} AS heading, u.summary
@@ -389,23 +406,26 @@ def _read_sql(self:PostgresIndexStore, uids, ctx, params, wheres):
     s = self.schema
     row_col = f'u.{s.unit_row_id_col} AS row_id, ' if s.unit_row_id_col else ''
     cat_col = f'u.{s.unit_category_col} AS category, ' if s.unit_category_col else ''
+    revision = f'u.{s.unit_version_col}' if s.unit_version_col else "''"
+    metadata = f'u.{s.unit_metadata_col}' if s.unit_metadata_col else "'{}'::jsonb"
+    provenance = f'{revision} AS version_id, {metadata} AS metadata, '
     base_where = ' AND '.join(wheres) or 'TRUE'
     if ctx > 0:
         params.extend([uids, ctx])
         ui, ci = len(params) - 1, len(params)
         sql = f"""WITH targets AS (
-                SELECT u.document_id, u.ordinal FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
+                SELECT u.document_id, u.ordinal, {revision} AS version_id FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
                 WHERE {base_where} AND u.{s.unit_id_col} = ANY(${ui}::text[])
             )
             SELECT DISTINCT {row_col}u.{s.unit_id_col} AS uid, u.document_id, d.{s.doc_name_col} AS filename,
-                u.ordinal, u.locator, u.{s.unit_page_col} AS page, u.{s.unit_heading_col} AS heading, {cat_col}u.text, u.summary
+                {provenance}u.ordinal, u.locator, u.{s.unit_page_col} AS page, u.{s.unit_heading_col} AS heading, {cat_col}u.text, u.summary
             FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
-            JOIN targets t ON t.document_id=u.document_id AND u.ordinal BETWEEN t.ordinal - ${ci} AND t.ordinal + ${ci}
+            JOIN targets t ON t.document_id=u.document_id AND {revision} IS NOT DISTINCT FROM t.version_id AND u.ordinal BETWEEN t.ordinal - ${ci} AND t.ordinal + ${ci}
             WHERE {base_where} ORDER BY d.{s.doc_name_col}, u.ordinal"""
     else:
         params.append(uids)
         sql = f"""SELECT {row_col}u.{s.unit_id_col} AS uid, u.document_id, d.{s.doc_name_col} AS filename,
-            u.ordinal, u.locator, u.{s.unit_page_col} AS page, u.{s.unit_heading_col} AS heading, {cat_col}u.text, u.summary
+            {provenance}u.ordinal, u.locator, u.{s.unit_page_col} AS page, u.{s.unit_heading_col} AS heading, {cat_col}u.text, u.summary
             FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
             WHERE {base_where} AND u.{s.unit_id_col} = ANY(${len(params)}::text[])
             ORDER BY d.{s.doc_name_col}, u.ordinal"""
@@ -416,7 +436,8 @@ def _read_unit(r, offset, limit):
     txt = str(r.get('text') or '')
     fname = str(r.get('filename') or f"Document {r['document_id']}")
     cats = [r['category']] if r.get('category') else list(path_categories(fname))
-    item = dict(id=str(r['uid']), document_id=str(r['document_id']), filename=fname, ordinal=int(r.get('ordinal') or 0),
+    metadata = _json_value(r.get('metadata'), {})
+    item = dict(version_id=str(r.get('version_id') or ''), metadata=metadata, id=str(r['uid']), document_id=str(r['document_id']), filename=fname, ordinal=int(r.get('ordinal') or 0),
         locator=str(r.get('locator') or ''), page=r.get('page'), heading=str(r.get('heading') or ''),
         categories=cats, offset=offset, text=txt[offset:offset+limit], summary=str(r.get('summary') or ''))
     if 'row_id' in r: item['row_id'] = r['row_id']
@@ -437,8 +458,7 @@ async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, lim
     for r in rows:
         item = _read_unit(r, offset, limit)
         if include_image and self.image_loader is not None and r.get('page') is not None:
-            img = self.image_loader(str(r['document_id']), int(r['page']))
-            if inspect.isawaitable(img): img = await img
+            img = await aload_page_image(self.image_loader, item['document_id'], int(r['page']), item['version_id'])
             if img: item['image'] = img
         out.append(item)
     return out

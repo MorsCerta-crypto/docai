@@ -139,25 +139,21 @@ async def _as_index(target:Doc|DocTree|DocIndex|IndexStore, mode:Mode='text')->D
 def _citations_from_units(units:list[dict])->list[Source]:
     return [Source(document_id=str(u.get('document_id') or ''), filename=str(u.get('filename') or ''),
         locator=str(u.get('locator') or ''), page=u.get('page'), unit_id=str(u.get('id') or ''),
-        snippet=norm_ws(u.get('text') or '')[:240]) for u in units]
+        version_id=str(u.get('version_id') or ''), snippet=norm_ws(u.get('text') or '')[:240]) for u in units]
 
 # %% #71169aea
 async def _store_bm25(idx:DocIndex, query:str, *, categories=None, document_id=None, document_ids=None, limit:int=12)->dict:
     if hasattr(idx.store, 'units'):
         return bm25_search(idx.store.units, query, categories=categories, document_id=document_id, document_ids=document_ids, limit=limit)
     if hasattr(idx.store, 'search'):
-        kw = dict(categories=categories, document_id=document_id, limit=limit)
-        if document_ids is not None:
-            import inspect
-            if 'document_ids' in inspect.signature(idx.store.search).parameters: kw['document_ids'] = document_ids
-        return await idx.store.search(query, **kw)
+        return await idx.restrict(document_ids).store.search(query, categories=categories, document_id=document_id, limit=limit)
     return dict(hits=[], total=0, next_offset=None)
 
 # %% #3b471713
 async def asearch_units(target:Doc|DocTree|DocIndex|IndexStore, query:str, *, categories:list[str]|None=None,
     document_id:str|None=None, document_ids:list[str]|None=None, limit:int=80)->list[dict]:
     "Find and read matching original units across any `Doc`, `DocTree`, `DocIndex`, or `IndexStore`."
-    idx = await _as_index(target)
+    idx = (await _as_index(target)).restrict(document_ids)
     res = await _store_bm25(idx, query, categories=categories, document_id=document_id, document_ids=document_ids, limit=limit)
     uids = [h['unit_id'] for h in (res.get('hits') or [])]
     return await idx.read(uids, limit=12000) if uids else []
@@ -200,7 +196,6 @@ def _search_result(query, mode, read_map, reasoning, trace, chosen=()):
 async def _lexical_result(idx, initial, read_limit, want_img, query, mode, trace):
     read_map = {}
     top_ids = [h['unit_id'] for h in (initial.get('hits') or [])[:min(read_limit, 5)]]
-    if not top_ids and hasattr(idx.store, 'units'): top_ids = [u.id for u in idx.store.units[:min(read_limit, 3)]]
     for u in (await idx.read(top_ids, context=1, include_image=want_img) if top_ids else []): read_map[u['id']] = u
     return _search_result(query, mode, read_map, 'Vectorless lexical retrieval (no LLM configured).', trace)
 
@@ -240,8 +235,7 @@ async def atree_search(
 )->SearchResult:
     "Retrieve relevant original units vectorlessly using outlines, BM25, and dual-mode (`text` or `vision`) LLM reasoning."
     check_mode(mode)
-    if isinstance(target, Doc) and mode == 'vision': target.page_images()
-    idx = await _as_index(target, mode=mode)
+    idx = (await _as_index(target, mode=mode)).restrict(document_ids)
     catalog = await _search_catalog(idx, document_ids)
     initial = await _store_bm25(idx, query, categories=categories, document_ids=document_ids, limit=10)
     trace = [dict(action=dict(action='outline', document_id=None), result=catalog),

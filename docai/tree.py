@@ -12,22 +12,26 @@ Docs: https://MorsCerta-crypto.github.io/docai/tree.md"""
 
 # %% auto #0
 __all__ = ['detect_heading', 'extract_refs', 'estimate_page_offset', 'verify_tree', 'split_large_nodes', 'optimize_tree',
-           'build_nodes', 'asummarize_tree', 'DocTree', 'abuild_tree', 'build_tree', 'IndexStore', 'MemoryIndexStore',
-           'DocIndex', 'abuild_index', 'build_index']
+           'build_nodes', 'asummarize_tree', 'DocTree', 'abuild_tree', 'build_tree', 'abuild_index', 'build_index',
+           'MemoryIndexStore', 'IndexStore', 'DocIndex']
 
 # %% #ab9482ca
 import json, re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from functools import partial
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable
 from fastcore.aio import run_sync
 from fastcore.basics import patch, groupby
 from fastcore.foundation import L
 from fastcore.meta import delegates
 from .core import Doc, Mode, TreeNode, Unit, check_mode, estimate_tokens, norm_ws, stable_id
-from .read import aread_doc
+from .read import aload_page_image, aread_doc
+from .index import *
 from .llm import acall_llm, amap_llm
+
+# %% #107a2325
+_all_ = ['MemoryIndexStore', 'IndexStore', 'DocIndex']
 
 # %% #2827e237
 _MD_HEAD_RE = re.compile(r'^(#{1,4})\s+(.+?)\s*#*$')
@@ -286,7 +290,7 @@ def build_nodes(
     optimize:bool=True, # Apply bottom-up cost optimization
 )->L:
     "Build a verified, subdivided, cost-optimized PageIndex node list for `units`."
-    root = TreeNode(id=stable_id(document_id, 'root'), parent_id=None, title=title or document_id,
+    root = TreeNode(id=stable_id(document_id, units[0].version_id if units else '', 'root'), parent_id=None, title=title or document_id,
         ordinal=0, document_id=document_id, level=0)
     if not units: return L([root])
     umap = {u.id: u for u in units}
@@ -315,6 +319,7 @@ async def asummarize_tree(
     mode:Mode='text', # `"text"` summarizes page text; `"vision"` summarizes page images
     min_units:int=1, # Minimum units in a leaf node to call the LLM
     concurrency:int=4, # Parallel LLM calls per tree level
+    image_loader:Callable|None=None, # Revision-bound page image loader
 )->L:
     "Enrich `TreeNode` summaries bottom-up using text (`mode='text'`) or page images (`mode='vision'`)."
     check_mode(mode)
@@ -323,7 +328,7 @@ async def asummarize_tree(
     for n in nodes: kids.setdefault(n.parent_id, []).append(n)
     by_lvl = {}
     for n in nodes: by_lvl.setdefault(n.level, []).append(n)
-    one = partial(_summarize_node, umap=umap, kids=kids, llm=llm, mode=mode, min_units=min_units)
+    one = partial(_summarize_node, umap=umap, kids=kids, llm=llm, mode=mode, min_units=min_units, image_loader=image_loader)
     for lvl in sorted(by_lvl, reverse=True): await amap_llm(one, by_lvl[lvl], concurrency=concurrency)
     return L(nodes)
 
@@ -335,7 +340,7 @@ def _summary_text(n, umap):
     return f'Write a concise 1-2 sentence summary for section "{n.title}":\n{body[:8000]}'
 
 # %% #91f0f5e1
-async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units):
+async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units, image_loader=None):
     cs = kids.get(n.id, [])
     if not cs and len(n.unit_ids) < min_units: return
     imgs = None
@@ -343,7 +348,10 @@ async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units):
         body = '\n'.join(f'- {c.title} (pp. {c.page_start}-{c.page_end}): {c.summary}' for c in cs)
         prompt = f'Write a concise 1-2 sentence summary for section "{n.title}" from its subsections:\n{body[:8000]}'
     elif mode == 'vision':
-        imgs = [umap[uid].image for uid in n.unit_ids[:6] if uid in umap and umap[uid].image]
+        members = [umap[uid] for uid in n.unit_ids[:6] if uid in umap]
+        imgs = [await aload_page_image(image_loader, u.document_id, u.page, u.version_id)
+            if image_loader is not None else u.image for u in members]
+        imgs = [img for img in imgs if img]
         if not imgs: prompt = _summary_text(n, umap)
         else: prompt = f'Write a concise 1-2 sentence summary of section "{n.title}" shown in these page images, noting key figures, tables, or rules.'
     else: prompt = _summary_text(n, umap)
@@ -361,6 +369,8 @@ class DocTree:
     nodes:L # Ordered `L[TreeNode]`
     units:L # Ordered `L[Unit]`
     mode:Mode='text' # Mode used to build the tree (`"text"` or `"vision"`)
+
+    image_loader:Callable|None=field(default=None, repr=False, compare=False) # Runtime original access, excluded from JSON
 
     def to_markdown(self, max_depth:int=4, summary_chars:int=140)->str:
         "Render a token-compact indented Table of Contents for LLM navigation or notebook display."
@@ -424,8 +434,8 @@ async def abuild_tree(
     if not headings and llm is not None: headings = await _detect_toc(d, units, llm, mode, toc_pages=toc_pages)
     nodes = build_nodes(d.id, units, title=d.filename or d.id, headings=headings,
         max_pages=max_pages, max_tokens=max_tokens, optimize=optimize)
-    if summarize and llm is not None: nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency)
-    return DocTree(document_id=d.id, filename=d.filename or d.id, nodes=nodes, units=units, mode=mode)
+    if summarize and llm is not None: nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency, image_loader=d.image_loader)
+    return DocTree(document_id=d.id, filename=d.filename or d.id, nodes=nodes, units=units, mode=mode, image_loader=d.image_loader)
 
 # %% #8af7eedf
 @delegates(abuild_tree)
@@ -439,112 +449,6 @@ def build_tree(doc:Doc|str|Path|bytes, **kwargs)->DocTree:
 def tree(self:Doc, **kwargs)->DocTree:
     "Build a PageIndex `DocTree` for this `Doc`."
     return build_tree(self, **kwargs)
-
-# %% #6200c015
-@runtime_checkable
-class IndexStore(Protocol):
-    "Storage-agnostic protocol for browsing, outlining, reading, and resolving references in a document package."
-    async def outline(self, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict: ...
-    async def browse(self, parent_id:str|None=None, *, offset:int=0, limit:int=20)->dict: ...
-    async def read(self, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict]: ...
-    async def resolve_ref(self, reference:str, *, offset:int=0, limit:int=10)->dict: ...
-    async def snapshot(self)->dict: ...
-
-# %% #8ee67ced
-class MemoryIndexStore:
-    "In-memory `IndexStore` over one or more `DocTree` objects."
-    def __init__(self, units:list[Unit], nodes:list[TreeNode], documents:list[dict]|None=None):
-        self.units, self.nodes, self.documents = L(units), L(nodes), list(documents or [])
-        self._umap = {u.id: u for u in self.units}
-        self._by_doc = {}
-        for u in self.units: self._by_doc.setdefault(u.document_id, []).append(u)
-        for seq in self._by_doc.values(): seq.sort(key=lambda u: u.ordinal)
-
-# %% #c2ac0efd
-@patch
-async def outline(self:MemoryIndexStore, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict:
-    if document_id is None:
-        roots = sorted((n for n in self.nodes if n.parent_id is None), key=lambda n: (n.title, n.document_id))
-        items = [n.to_dict() | dict(units=len(self._by_doc.get(n.document_id, []))) for n in roots[offset:offset+limit]]
-        return dict(documents=items, total=len(roots), next_offset=offset+limit if offset+limit < len(roots) else None)
-    rows = [n for n in self.nodes if n.document_id == document_id and n.level <= max_depth]
-    return dict(document_id=document_id, nodes=[n.to_dict() for n in rows[offset:offset+limit]],
-        total=len(rows), next_offset=offset+limit if offset+limit < len(rows) else None)
-
-# %% #a65df96c
-@patch
-async def browse(self:MemoryIndexStore, parent_id:str|None=None, *, offset:int=0, limit:int=20)->dict:
-    kids = sorted((n for n in self.nodes if n.parent_id == parent_id), key=lambda n: (n.document_id, n.ordinal))
-    return dict(nodes=[n.to_dict() for n in kids[offset:offset+limit]], total=len(kids),
-        next_offset=offset+limit if offset+limit < len(kids) else None)
-
-# %% #b584ae8f
-@patch
-async def read(self:MemoryIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict]:
-    ids, seen = [], set()
-    for uid in unit_ids or []:
-        u = self._umap.get(uid)
-        if not u: continue
-        seq = self._by_doc.get(u.document_id, []) if context > 0 else [u]
-        pos = next((i for i, x in enumerate(seq) if x.id == uid), 0)
-        win = seq[max(0, pos - context):min(len(seq), pos + context + 1)] if context > 0 else [u]
-        for x in win:
-            if x.id not in seen:
-                seen.add(x.id)
-                ids.append(x.id)
-    out = []
-    for uid in ids:
-        u = self._umap[uid]
-        d = u.to_dict(include_image=include_image)
-        d.update(offset=offset, text=u.text[offset:offset+limit])
-        if offset + limit < len(u.text): d['next_offset'] = offset + limit
-        out.append(d)
-    return out
-
-# %% #8d05612b
-@patch
-async def resolve_ref(self:MemoryIndexStore, reference:str, *, offset:int=0, limit:int=10)->dict:
-    ref_n = re.sub(r'[^a-z0-9]+', '', str(reference or '').casefold())
-    matches = []
-    for u in self.units:
-        fn_n = re.sub(r'[^a-z0-9]+', '', u.filename.casefold())
-        hd_n = re.sub(r'[^a-z0-9]+', '', u.heading.casefold())
-        hit = ref_n and (ref_n in fn_n or ref_n in hd_n or any(ref_n in re.sub(r'[^a-z0-9]+', '', r.casefold()) for r in u.references))
-        if hit:
-            matches.append(dict(unit_id=u.id, document_id=u.document_id, filename=u.filename,
-                locator=u.locator, snippet=norm_ws(u.text)[:240]))
-    return dict(hits=matches[offset:offset+limit], total=len(matches),
-        next_offset=offset+limit if offset+limit < len(matches) else None)
-
-# %% #7bd0fa7b
-@patch
-async def snapshot(self:MemoryIndexStore)->dict:
-    readable, total = sum(u.read_status in ('readable', 'vision_only') for u in self.units), len(self.units)
-    docs = self.documents or [dict(id=d, filename=seq[0].filename) for d, seq in self._by_doc.items()]
-    fp = stable_id(*sorted(f'{u.document_id}:{u.version_id}:{u.id}' for u in self.units))
-    return dict(total=total, readable=readable, unreadable_units=total-readable, indexed=total,
-        coverage_ratio=(readable/total) if total else 0.0, accessible_documents=docs, fingerprint=fp)
-
-# %% #f3fbe508
-class DocIndex:
-    "High-level facade over any `IndexStore` for multi-document PageIndex navigation."
-    def __init__(self, store:IndexStore): self.store = store
-    async def outline(self, document_id:str|None=None, *, max_depth:int=3, offset:int=0, limit:int=80)->dict:
-        return await self.store.outline(document_id, max_depth=max_depth, offset=offset, limit=limit)
-    async def browse(self, parent_id:str|None=None, *, offset:int=0, limit:int=20)->dict:
-        return await self.store.browse(parent_id, offset=offset, limit=limit)
-    async def read(self, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[dict]:
-        return await self.store.read(unit_ids, offset=offset, limit=limit, context=context, include_image=include_image)
-    async def resolve_ref(self, reference:str, *, offset:int=0, limit:int=10)->dict:
-        return await self.store.resolve_ref(reference, offset=offset, limit=limit)
-    async def snapshot(self)->dict: return await self.store.snapshot()
-
-    @classmethod
-    def from_trees(cls, trees:list[DocTree])->'DocIndex':
-        units = [u for t in trees for u in t.units]
-        nodes = [n for t in trees for n in t.nodes]
-        docs = [dict(id=t.document_id, filename=t.filename, mode=t.mode) for t in trees]
-        return cls(MemoryIndexStore(units, nodes, docs))
 
 # %% #2f9671cf
 async def abuild_index(

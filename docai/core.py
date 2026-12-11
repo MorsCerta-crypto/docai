@@ -73,10 +73,11 @@ class Source:
     unit_id:str='' # Indexed unit identifier
     quote:str='' # Verbatim quote from the source
     snippet:str='' # Short excerpt around the match
+    version_id:str='' # Immutable original revision; empty when unresolved
 
     def to_dict(self)->dict[str,Any]:
         return dict(document_id=self.document_id, filename=self.filename, locator=self.locator,
-            page=self.page, unit_id=self.unit_id, quote=self.quote, snippet=self.snippet)
+            page=self.page, unit_id=self.unit_id, quote=self.quote, snippet=self.snippet, version_id=self.version_id)
 
 @dataclass
 class Quote:
@@ -99,15 +100,15 @@ class Page:
     heading:str='' # Primary detected heading on this page
     tables:list=field(default_factory=list) # Structured tables extracted from this page
     image:bytes|None=None # Rendered image bytes for vision-based PageIndex
-    status:str='' # `"readable"`, `"vision_only"`, or `"empty"`
+    status:str='' # readable, vision_only, empty, unread, or error
     metadata:dict[str,Any]=field(default_factory=dict) # Format-specific page metadata
 
     def __post_init__(self):
         if not self.locator: self.locator = f'Page {self.number}'
-        if not self.status: self.status = 'readable' if self.text.strip() else ('vision_only' if self.image else 'empty')
+        if not self.status: self.status = 'readable' if self.text.strip() else ('vision_only' if self.image else 'unread')
 
     def _repr_markdown_(self)->str:
-        preview = norm_ws(self.text)[:140] or ('[image]' if self.image else '[empty]')
+        preview = norm_ws(self.text)[:140] or ('[image]' if self.image else f'[{self.status}]')
         return f'**{self.locator}** ({self.status}, {estimate_tokens(self.text)} tok): {preview}' 
 
 # %% #f12c2a95
@@ -121,7 +122,7 @@ class Unit:
     text:str='' # Original unit text
     filename:str='' # Source filename
     page:int|None=None # 1-based page number
-    version_id:str='v1' # Document version tag
+    version_id:str='' # Immutable original revision; empty when unresolved
     read_status:str='readable' # `"readable"`, `"vision_only"`, or `"empty"`
     heading:str='' # Section heading for this unit
     summary:str='' # Short summary (optional)
@@ -143,16 +144,21 @@ def to_dict(self:Unit, include_image:bool=False)->dict[str,Any]:
 @dataclass
 class Doc:
     "Parsed document holding pages, optional outline, metadata, and raw source bytes."
-    id:str # Stable document identifier
+    id:str='' # Host document identifier; defaults to filename and complete source revision
     filename:str='' # Display filename
     pages:L=field(default_factory=L) # Ordered `L` of `Page` objects
     outline:list[dict[str,Any]]=field(default_factory=list) # Native headings/bookmarks `[{level, title, page}]`
     metadata:dict[str,Any]=field(default_factory=dict) # Document-level metadata
     source_bytes:bytes|None=None # Original raw bytes (for lazy vision rendering or OOXML tools)
     mime_type:str='' # Detected MIME type
+    version_id:str='' # Host revision or complete source content hash
 
     def __post_init__(self):
         if not isinstance(self.pages, L): self.pages = L(self.pages)
+        if not self.version_id:
+            self.version_id = hashlib.sha256(self.source_bytes).hexdigest() if self.source_bytes is not None else stable_id(
+                *[(p.number, p.text, p.image) for p in self.pages])
+        if not self.id: self.id = stable_id(self.filename, self.version_id)
 
     @property
     def text(self)->str: return '\n\n'.join(p.text for p in self.pages if p.text)
@@ -165,21 +171,25 @@ class Doc:
 
 # %% #0dc90d2a
 @patch
-def to_units(self:Doc, version_id:str='v1', categories:list[str]|None=None)->L:
+def to_units(self:Doc, version_id:str|None=None, categories:list[str]|None=None)->L:
     "Convert pages into addressable `Unit` records preserving locators and page images."
+    version_id = version_id or self.version_id
     cats = list(categories) if categories else list(self.categories)
     plain_text = self.mime_type == 'text/plain' and len(self.pages) == 1
-    return L(Unit(id=stable_id(self.id, version_id, idx, p.locator), document_id=self.id, ordinal=idx,
+    return L(Unit(id=stable_id(self.id, version_id, p.number), document_id=self.id, ordinal=p.number - 1,
         locator='Text' if plain_text else p.locator, text=p.text, filename=self.filename, page=None if plain_text else p.number,
         version_id=version_id, read_status=p.status, heading=p.heading, categories=list(cats),
-        image=p.image, metadata=dict(p.metadata)) for idx, p in enumerate(self.pages))
+        image=p.image, metadata=dict(p.metadata, parser_version=self.metadata.get('parser_version', ''))) for p in self.pages)
 
 # %% #db45ec5d
 @patch(cls_method=True)
-def from_text(cls:Doc, text:str, filename:str='document.txt', id:str|None=None)->'Doc':
+def from_text(
+    cls:Doc, text:str, filename:str='document.txt', id:str|None=None,
+    version_id:str='', # Host revision; otherwise the complete input determines the revision
+)->'Doc':
     "Create a single-page `Doc` from plain text or Markdown."
     raw = str(text or '')
-    return cls(id=id or stable_id(filename, raw[:512]), filename=filename, pages=L([Page(1, raw)]), mime_type='text/plain')
+    return cls(id=id or '', filename=filename, pages=L([Page(1, raw)]), mime_type='text/plain', version_id=version_id)
 
 # %% #1985c2a7
 @patch(cls_method=True)
@@ -191,8 +201,7 @@ def from_pages(cls:Doc, pages:list, filename:str='document.txt', id:str|None=Non
         elif isinstance(item, str): ps.append(Page(i, item))
         else: ps.append(Page(int(item.get('page') or i), str(item.get('text') or ''), locator=str(item.get('locator') or ''),
             heading=str(item.get('heading') or ''), image=item.get('image'), status=str(item.get('status') or '')))
-    seed = ps[0].text[:256] if ps else ''
-    return cls(id=id or stable_id(filename, len(ps), seed), filename=filename, pages=ps, outline=list(outline or []))
+    return cls(id=id or '', filename=filename, pages=ps, outline=list(outline or []))
 
 # %% #6ce8a7ac
 @patch

@@ -4,7 +4,7 @@
 
 > Read PDFs, Office files, text, and images into a unified `Doc` for text-based or vision-based PageIndex.
 
-`read_doc` turns a file path, raw bytes, or an existing `Doc` into a `Doc`. In `mode="text"` it extracts structured pages via `xberg` (plus native `oxml` for `.docx` and `oxl` for `.xlsx`). In `mode="vision"` it renders PDF pages (or normalizes image inputs) into token-efficient JPEG bytes so downstream PageIndex and extraction calls work directly on page images without requiring OCR.
+`read_doc` turns a file path, raw bytes, or an existing `Doc` into a `Doc`. Native text and structure come from `xberg`, `oxml` for Word, and `oxl` for Excel. Both PDF modes retain every physical page. In `mode="vision"`, images load through `Doc.page_images` or the index image loader when a processing step requests them. `max_pages` controls image preloading and defaults to zero. It never limits the page list.
 
 Docs: https://MorsCerta-crypto.github.io/docai/read.md"""
 
@@ -13,12 +13,14 @@ Docs: https://MorsCerta-crypto.github.io/docai/read.md"""
 # %% auto #0
 __all__ = ['NamedFile', 'ImageQuality', 'DEFAULT_MISTRAL_OCR_BASE', 'DEFAULT_MISTRAL_OCR_MODEL', 'ArchiveLimits',
            'ArchiveInspection', 'inspect_archive', 'decode_text', 'strip_html', 'parse_email_bytes',
-           'extract_msg_fallback', 'expand_container', 'text_quality', 'prepare_image', 'chunk_image', 'render_pages',
-           'VisionConfig', 'cap_image_bytes', 'prepare_vision_images', 'render_page_image', 'read_xlsx_doc',
-           'read_docx_doc', 'mistral_ocr', 'make_mistral_ocr', 'normalize_ocr_language', 'aread_doc', 'read_doc']
+           'extract_msg_fallback', 'expand_container', 'text_quality', 'prepare_image', 'chunk_image', 'VisionConfig',
+           'cap_image_bytes', 'prepare_vision_images', 'render_pages', 'render_page_image', 'read_xlsx_doc',
+           'read_docx_doc', 'mistral_ocr', 'make_mistral_ocr', 'normalize_ocr_language', 'aload_page_image',
+           'aread_doc', 'read_doc']
 
 # %% #216ab18e
-import asyncio, base64, io, math, mimetypes, os, re, shutil, stat, subprocess, tempfile, zipfile
+import asyncio, base64, inspect, io, math, mimetypes, os, re, shutil, stat, subprocess, tempfile, zipfile
+from . import __version__
 from dataclasses import asdict, dataclass, field, replace
 from email import policy as email_policy
 from email.parser import BytesParser
@@ -267,33 +269,6 @@ def chunk_image(
             y += step
         return out
 
-# %% #90c6d1ad
-def render_pages(
-    pdf_bytes:bytes, # Raw PDF bytes
-    *,
-    dpi:int=150, # Rasterization DPI
-    pages:list[int]|None=None, # Optional 1-based page numbers to render
-    max_dim:int=1568, # Longest-edge pixel cap
-    max_pages:int=100, # Maximum pages to render when `pages` is omitted
-)->dict[int,bytes]:
-    "Render PDF pages to normalized JPEG bytes using Poppler's `pdftoppm`."
-    if not shutil.which('pdftoppm'): raise RuntimeError('Poppler `pdftoppm` is required to render PDF pages for vision mode.')
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_p = Path(tmp)
-        pdf_p = tmp_p / 'doc.pdf'
-        pdf_p.write_bytes(pdf_bytes)
-        out = {}
-        ranges = [(p, p) for p in sorted(set(pages))] if pages else [(1, max_pages)]
-        for p0, p1 in ranges:
-            prefix = tmp_p / f'p_{p0}_{p1}'
-            cmd = ['pdftoppm', '-jpeg', '-r', str(dpi), '-f', str(p0), '-l', str(p1), str(pdf_p), str(prefix)]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0: raise RuntimeError(f'pdftoppm failed: {res.stderr.strip()}')
-            for img_p in sorted(tmp_p.glob(f'p_{p0}_{p1}-*.jpg')):
-                num = int(img_p.stem.rsplit('-', 1)[-1])
-                out[num] = prepare_image(img_p.read_bytes(), max_dim=max_dim, fmt='JPEG')
-        return out
-
 # %% #b17af84b
 ImageQuality = Literal['auto', 'low', 'medium', 'high', 'ultra_high', 'original']
 _VISION_QUALITIES = frozenset({'auto', 'low', 'medium', 'high', 'ultra_high', 'original'})
@@ -363,6 +338,45 @@ def prepare_vision_images(images:list[dict], vision:VisionConfig|Mapping|None)->
             mime_type=mime, render_dpi=min(rdpi, pol.dpi) if rdpi else None))
     return out
 
+# %% #a5eea3c1
+def _page_ranges(pages, max_pages):
+    wanted = sorted(set(pages)) if pages is not None else list(range(1, max_pages + 1))
+    if any(p < 1 for p in wanted): raise ValueError('Physical page numbers must be positive.')
+    ranges = []
+    for number in wanted:
+        if ranges and number == ranges[-1][1] + 1: ranges[-1] = (ranges[-1][0], number)
+        else: ranges.append((number, number))
+    return ranges
+
+# %% #90c6d1ad
+def render_pages(
+    pdf_bytes:bytes, # Raw PDF bytes
+    *,
+    dpi:int=150, # Rasterization DPI
+    pages:list[int]|None=None, # Optional 1-based page numbers to render
+    max_dim:int=1568, # Longest-edge pixel cap
+    policy=None, # Optional VisionConfig applied to the original raster
+    max_pages:int=100, # Maximum pages to render when `pages` is omitted
+)->dict[int,bytes]:
+    "Render PDF pages to normalized JPEG bytes using Poppler's `pdftoppm`."
+    if pages is not None and not pages: return {}
+    pol = VisionConfig.resolve(policy) if policy is not None else VisionConfig(dpi=dpi, max_width=max_dim, max_height=max_dim)
+    if not shutil.which('pdftoppm'): raise RuntimeError('Poppler `pdftoppm` is required to render PDF pages for vision mode.')
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        pdf_p = tmp_p / 'doc.pdf'
+        pdf_p.write_bytes(pdf_bytes)
+        out = {}
+        for p0, p1 in _page_ranges(pages, max_pages):
+            prefix = tmp_p / f'p_{p0}_{p1}'
+            cmd = ['pdftoppm', '-jpeg', '-r', str(pol.dpi), '-f', str(p0), '-l', str(p1), str(pdf_p), str(prefix)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0: raise RuntimeError(f'pdftoppm failed: {res.stderr.strip()}')
+            for img_p in sorted(tmp_p.glob(f'p_{p0}_{p1}-*.jpg')):
+                num = int(img_p.stem.rsplit('-', 1)[-1])
+                out[num] = cap_image_bytes(img_p.read_bytes(), pol)[0]
+        return out
+
 # %% #0998934f
 def render_page_image(
     data:bytes, # Raw PDF or image bytes
@@ -382,10 +396,10 @@ def render_page_image(
         return cap_image_bytes(data, pol) if pol else (prepare_image(data, max_dim=eff_dim, fmt='JPEG'), 'image/jpeg')
     if mime_type == 'application/pdf' or data.startswith(b'%PDF-'):
         pno = max(1, int(page or 1))
-        imgs = render_pages(data, dpi=eff_dpi, pages=[pno], max_dim=eff_dim)
+        imgs = render_pages(data, dpi=eff_dpi, pages=[pno], max_dim=eff_dim, policy=pol)
         raw = imgs.get(pno)
         if raw is None: return None
-        return cap_image_bytes(raw, pol) if pol else (raw, 'image/jpeg')
+        return raw, 'image/jpeg'
     return None
 
 # %% #06ffe573
@@ -418,7 +432,7 @@ def read_xlsx_doc(
         outline.append(dict(level=1, title=name, page=idx))
     meta = dict(reader='oxl', sheets=list(wb.sheets))
     if hasattr(wb, 'overview'): meta['overview'] = wb.overview()
-    return Doc(id=doc_id or stable_id(filename, len(content), content[:256]), filename=filename, pages=pages, outline=outline,
+    return Doc(id=doc_id or '', filename=filename, pages=pages, outline=outline,
         metadata=meta, source_bytes=content, mime_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 # %% #09b99e5c
@@ -442,7 +456,7 @@ def read_docx_doc(
             outline.append(dict(level=lvl, title=txt, page=1))
         else: lines.append(txt)
     full = '\n\n'.join(lines) or doc.story.text
-    return Doc(id=doc_id or stable_id(filename, len(content), content[:256]), filename=filename,
+    return Doc(id=doc_id or '', filename=filename,
         pages=L([Page(1, full, heading=outline[0]['title'] if outline else '')]), outline=outline, metadata=dict(reader='oxml'),
         source_bytes=content, mime_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
 
@@ -547,33 +561,66 @@ def normalize_ocr_language(backend:str, language:str)->str:
     if backend.lower() != 'tesseract': return language
     return '+'.join(_TESS_LANG_ALIASES.get(p, p) for p in language.split('+'))
 
+# %% #1e22eecf
+def _pdf_page_count(data):
+    if not shutil.which('pdfinfo'): raise RuntimeError('Incomplete PDF import: physical page count requires Poppler pdfinfo.')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/'source.pdf'
+        path.write_bytes(data)
+        res = subprocess.run(['pdfinfo', str(path)], capture_output=True, text=True)
+    match = re.search(r'^Pages:\s+(\d+)\s*$', res.stdout, re.M)
+    if res.returncode or not match: raise RuntimeError(f'Incomplete PDF import: physical page count unavailable. {res.stderr.strip()}')
+    return int(match[1])
+
+# %% #5b56b943
+def _pdf_pages(data, item=None, error=''):
+    structure = getattr(getattr(item, 'metadata', None), 'pages', None)
+    count = getattr(structure, 'total_count', None) or _pdf_page_count(data)
+    native = {p.page_number: p for p in getattr(item, 'pages', None) or []}
+    infos = {p.number: p for p in getattr(structure, 'pages', None) or []}
+    pages = L()
+    for number in range(1, count + 1):
+        pg, info = native.get(number), infos.get(number)
+        text, tables = str(getattr(pg, 'content', '') or ''), list(getattr(pg, 'tables', None) or [])
+        visual = bool(getattr(pg, 'image_indices', None) or getattr(info, 'image_count', None) or getattr(info, 'has_vector_graphics', False))
+        blank = getattr(info, 'is_blank', None)
+        status = 'readable' if text.strip() else ('error' if error else 'vision_only' if visual or blank is False else 'unread')
+        metadata = dict(is_blank=False if visual else None, native_is_blank=blank)
+        if error: metadata['read_error'] = error
+        pages.append(Page(number, text, tables=tables, status=status, metadata=metadata))
+    return pages
+
 # %% #2f759684
 async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False,
     ocr_backend:str='tesseract', ocr_language:str='de', force_ocr:bool=False)->Doc:
     import xberg
     ocr_cfg = xberg.OcrConfig(enabled=True, backend=ocr_backend, language=[normalize_ocr_language(ocr_backend, ocr_language)]) if ocr else None
     cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=ocr_cfg, force_ocr=bool(ocr and force_ocr), disable_ocr=not ocr)
-    res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)
-    if not res.results: raise RuntimeError(f'xberg returned no results for {filename!r}')
-    item = res.results[0]
-    pages = L()
-    if item.pages:
-        for idx, pg in enumerate(item.pages, 1):
-            pnum = int(getattr(pg, 'page_number', None) or idx)
-            txt = str(getattr(pg, 'content', '') or '')
-            pages.append(Page(number=pnum, text=txt, tables=list(getattr(pg, 'tables', None) or [])))
-    else: pages.append(Page(number=1, text=str(getattr(item, 'content', '') or ''), tables=list(getattr(item, 'tables', None) or [])))
+    item, error = None, ''
+    try:
+        res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)
+        if not res.results: raise RuntimeError(f'xberg returned no results for {filename!r}')
+        item = res.results[0]
+    except Exception as exc:
+        if mime != 'application/pdf': raise
+        error = str(exc)
+    if mime == 'application/pdf': pages = _pdf_pages(data, item, error)
+    elif item.pages:
+        pages = L(Page(number=int(pg.page_number), text=str(pg.content or ''), tables=list(pg.tables or [])) for pg in item.pages)
+    else: pages = L([Page(1, str(item.content or ''), tables=list(item.tables or []))])
     method = str(getattr(item, 'extraction_method', '') or '')
-    ocr_used = bool(ocr and (force_ocr or 'ocr' in method.lower() or mime.startswith('image/')))
-    return Doc(id=stable_id(filename, len(data), data[:256]), filename=filename, pages=pages,
-        metadata=dict(reader='xberg', extraction_method=method, ocr_used=ocr_used), source_bytes=data, mime_type=mime)
+    metadata = dict(reader='xberg', extraction_method=method,
+        ocr_used=bool(ocr and (force_ocr or 'ocr' in method.lower() or mime.startswith('image/'))),
+        parser_version=f'docai:{__version__}/xberg:{xberg.__version__}')
+    if error: metadata['read_error'] = error
+    return Doc(filename=filename, pages=pages, metadata=metadata, source_bytes=data, mime_type=mime)
 
 # %% #05931c33
 async def _read_with_ocr_fn(data:bytes, fname:str, mime:str, ocr_fn:Callable, *, force_ocr:bool=False, min_text_density:int=40)->Doc:
     if force_ocr or mime.startswith('image/'):
         ocr_pages = await maybe_await(ocr_fn(data, mime, None))
         pages = L(Page(number=k + 1, text=ocr_pages[k]) for k in sorted(ocr_pages))
-        return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname, pages=pages,
+        return Doc(filename=fname, pages=pages,
             metadata=dict(reader='ocr_fn', ocr_used=True), source_bytes=data, mime_type=mime)
     native = None
     try: native = await _read_via_xberg(data, fname, mime, ocr=False)
@@ -581,7 +628,7 @@ async def _read_with_ocr_fn(data:bytes, fname:str, mime:str, ocr_fn:Callable, *,
     if native is None or not native.pages:
         ocr_pages = await maybe_await(ocr_fn(data, mime, None))
         pages = L(Page(number=k + 1, text=ocr_pages[k]) for k in sorted(ocr_pages))
-        return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname, pages=pages,
+        return Doc(filename=fname, pages=pages,
             metadata=dict(reader='ocr_fn', ocr_used=True), source_bytes=data, mime_type=mime)
     unreadable = [i for i, p in enumerate(native.pages)
         if text_quality(p.text, 1)['needs_vision'] or text_quality(p.text, 1)['chars_per_page'] < min_text_density]
@@ -594,6 +641,34 @@ async def _read_with_ocr_fn(data:bytes, fname:str, mime:str, ocr_fn:Callable, *,
     return Doc(id=native.id, filename=fname, pages=merged,
         metadata=dict(reader='xberg+ocr_fn', ocr_used=True, ocr_pages=unreadable), source_bytes=data, mime_type=mime)
 
+# %% #dcbca42b
+def _update_page_image_status(page, policy):
+    if page.text.strip(): return
+    with Image.open(io.BytesIO(page.image)) as image: blank = image.convert('L').getextrema() == (255, 255)
+    if blank and any((policy.max_width, policy.max_height, policy.max_pixels)): page.metadata['is_blank'], page.status = None, 'unread'
+    else:
+        page.metadata['is_blank'] = blank
+        page.status = 'empty' if blank else 'vision_only'
+
+# %% #a9598ac8
+def _cached_page_images(doc, pages, policy):
+    if not hasattr(doc, '_image_cache'): doc._image_cache = tempfile.TemporaryDirectory(prefix='docai-pages-')
+    cache = Path(doc._image_cache.name)
+    files = {p.number: cache/stable_id(doc.version_id, p.number, policy) for p in pages}
+    missing = [p for p in pages if not files[p.number].exists()]
+    try:
+        for number, image in render_pages(doc.source_bytes, pages=[p.number for p in missing], policy=policy).items():
+            files[number].write_bytes(image)
+    except RuntimeError as exc:
+        for p in missing: p.metadata['render_error'] = str(exc)
+        raise
+    images = {}
+    for p in pages:
+        path = files[p.number]
+        if path.exists(): images[p.number] = path.read_bytes()
+        else: p.metadata['render_error'] = 'Requested raster was not produced.'
+    return images
+
 # %% #2fe259f3
 @patch
 def page_images(
@@ -602,34 +677,52 @@ def page_images(
     *,
     dpi:int=150, # Rasterization DPI
     max_dim:int=1568, # Longest-edge pixel cap
+    policy:VisionConfig|Mapping|None=None, # Explicit resolution policy, applied before preview capping
 )->dict[int,bytes]:
-    "Return `{page_number: jpeg_bytes}` for `self`, lazily rendering missing PDF pages via Poppler."
-    wanted = list(pages) if pages is not None else [p.number for p in self.pages]
-    existing = {p.number: p.image for p in self.pages if p.image is not None}
-    missing = [n for n in wanted if n not in existing]
-    if missing and self.source_bytes and (self.mime_type == 'application/pdf' or self.filename.lower().endswith('.pdf')):
-        rendered = render_pages(self.source_bytes, dpi=dpi, pages=missing, max_dim=max_dim)
-        pmap = {p.number: p for p in self.pages}
-        for num, img in rendered.items():
-            if num in pmap: pmap[num].image = img
-            else: self.pages.append(Page(number=num, image=img))
-            existing[num] = img
-        self.pages.sort(key=lambda p: p.number)
-    return {n: existing[n] for n in wanted if n in existing}
+    "Read requested PDF page images, caching rasters on disk and keeping the current group in memory."
+    wanted = list(dict.fromkeys(pages)) if pages is not None else [p.number for p in self.pages]
+    pmap = {p.number: p for p in self.pages}
+    if any(n not in pmap for n in wanted): raise ValueError('Requested page is outside the physical page list.')
+    selected = [pmap[n] for n in wanted]
+    if not self.source_bytes or self.mime_type != 'application/pdf': return {p.number: p.image for p in selected if p.image is not None}
+    pol = VisionConfig.resolve(policy) if policy is not None else VisionConfig(dpi=dpi, max_width=max_dim, max_height=max_dim)
+    for p in self.pages: p.image = None
+    if not wanted: return {}
+    images = _cached_page_images(self, selected, pol)
+    for p in selected:
+        p.image = images.get(p.number)
+        if p.image is None: continue
+        p.metadata.pop('render_error', None)
+        _update_page_image_status(p, pol)
+    return images
+
+# %% #864677b6
+async def aload_page_image(loader, document_id, page, version_id=''):
+    "Call a sync or async image loader, passing the original revision when supported."
+    if loader is None or page is None: return None
+    params = inspect.signature(loader).parameters
+    kwargs = dict(version_id=version_id) if 'version_id' in params or any(p.kind == p.VAR_KEYWORD for p in params.values()) else {}
+    return await maybe_await(loader(document_id, page, **kwargs))
+
+@patch
+def image_loader(self:Doc, document_id:str, page:int, *, version_id:str='', policy:VisionConfig|None=None)->bytes|None:
+    "Load a page only from this document and original revision."
+    if (document_id, version_id) != (self.id, self.version_id): return None
+    return self.page_images([page], policy=policy or self.metadata.get('vision_policy')).get(page)
 
 # %% #11be0dd8
 def _read_text_doc(data, fname, suffix, mime):
     if suffix in {'.txt', '.md', '.markdown', '.rst', '.csv'}:
         txt = decode_text(data)
-        return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname, pages=L([Page(1, txt)]), outline=_md_outline(txt),
+        return Doc(filename=fname, pages=L([Page(1, txt)]), outline=_md_outline(txt),
             metadata=dict(reader='text', ocr_used=False), source_bytes=data, mime_type=mime)
     if suffix in {'.html', '.htm'}:
         txt = strip_html(decode_text(data))
-        return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname,
+        return Doc(filename=fname,
             pages=L([Page(1, txt)]), metadata=dict(reader='html', ocr_used=False), source_bytes=data, mime_type='text/html')
     if suffix == '.eml' or mime == 'message/rfc822':
         parsed = parse_email_bytes(data, include_attachments=False)
-        return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname,
+        return Doc(filename=fname,
             pages=L([Page(1, parsed['text'])]), metadata=dict(reader='eml', headers=parsed['headers'], defects=parsed['defects'], ocr_used=False),
             source_bytes=data, mime_type='message/rfc822')
 
@@ -646,27 +739,25 @@ async def _read_image_doc(data, fname, mime, mode, max_dim, ocr_fn, ocr_backend,
                 txt = (await _read_via_xberg(data, fname, mime, ocr=True, ocr_backend=ocr_backend, ocr_language=ocr_language, force_ocr=True)).text
                 ocr_used = True
             except Exception: txt = ''
-    return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname,
+    return Doc(filename=fname,
         pages=L([Page(1, txt, image=img)]), metadata=dict(reader='image', ocr_used=ocr_used), source_bytes=data, mime_type=mime)
 
 # %% #7ab01d13
 async def _read_pdf_vision(data, fname, mime, dpi, max_dim, max_pages):
-    rendered = render_pages(data, dpi=dpi, max_dim=max_dim, max_pages=max_pages)
-    text_map = {}
-    try:
-        tdoc = await _read_via_xberg(data, fname, mime, ocr=False)
-        text_map = {p.number: p.text for p in tdoc.pages}
-    except Exception: pass
-    pages = L(Page(number=n, text=text_map.get(n, ''), image=img) for n, img in sorted(rendered.items()))
-    return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname, pages=pages,
-        metadata=dict(reader='vision+xberg', ocr_used=False), source_bytes=data, mime_type=mime)
+    doc = await _read_via_xberg(data, fname, mime, ocr=False)
+    doc.metadata['reader'] = 'vision+xberg'
+    doc.metadata['vision_policy'] = dict(dpi=dpi, max_width=max_dim, max_height=max_dim)
+    if max_pages:
+        try: doc.page_images([p.number for p in doc.pages[:max_pages]], dpi=dpi, max_dim=max_dim)
+        except RuntimeError as exc: doc.metadata['render_error'] = str(exc)
+    return doc
 
 # %% #1ffefdb8
 async def _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr):
     try: return await _read_via_xberg(data, fname, mime, ocr=ocr, ocr_backend=ocr_backend, ocr_language=ocr_language, force_ocr=force_ocr)
     except Exception:
         if Path(fname).suffix.lower() == '.msg' or mime == 'application/vnd.ms-outlook':
-            return Doc(id=stable_id(fname, len(data), data[:256]), filename=fname, pages=L([Page(1, extract_msg_fallback(data))]),
+            return Doc(filename=fname, pages=L([Page(1, extract_msg_fallback(data))]),
                 metadata=dict(reader='msg_fallback', ocr_used=False), source_bytes=data, mime_type='application/vnd.ms-outlook')
         raise
 
@@ -687,7 +778,7 @@ def _read_office_doc(data, fname, suffix):
     except ImportError: return
 
 # %% #2052cf0c
-async def aread_doc(
+async def _aread_doc(
     src:str|Path|bytes|Doc, # File path, raw bytes, or existing `Doc`
     *,
     filename:str|None=None, # Filename hint when `src` is `bytes`
@@ -700,12 +791,13 @@ async def aread_doc(
     ocr_language:str='de', # OCR language hint
     force_ocr:bool=False, # Run OCR on all pages even when native text is present
     min_text_density:int=40, # Minimum chars/page before selective `ocr_fn` triggers
-    max_pages:int=100, # Page cap when rasterizing PDFs in vision mode
+    max_pages:int=0, # Images to preload in vision mode; all physical pages remain addressable
 )->Doc:
     "Read a document into a `Doc`, supporting selective per-page OCR and vision-based PageIndex."
     check_mode(mode)
+    if max_pages < 0: raise ValueError('max_pages must be non-negative.')
     if isinstance(src, Doc):
-        if mode == 'vision': src.page_images(dpi=dpi, max_dim=max_dim)
+        if mode == 'vision' and max_pages: src.page_images([p.number for p in src.pages[:max_pages]], dpi=dpi, max_dim=max_dim)
         return src
     data, fname = _doc_source(src, filename)
     suffix, mime = Path(fname).suffix.lower(), _guess_mime(fname, data)
@@ -718,6 +810,19 @@ async def aread_doc(
         return await _read_pdf_vision(data, fname, mime, dpi, max_dim, max_pages)
     if ocr_fn is not None: return await _read_with_ocr_fn(data, fname, mime, ocr_fn, force_ocr=force_ocr, min_text_density=min_text_density)
     return await _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr)
+
+# %% #a0dbfc96
+@delegates(_aread_doc)
+async def aread_doc(
+    src:str|Path|bytes|Doc, # Source document
+    *, document_id:str|None=None, version_id:str|None=None, **kwargs,
+)->Doc:
+    "Read every physical page with optional host document and immutable revision identifiers."
+    doc = await _aread_doc(src, **kwargs)
+    if document_id is not None or version_id is not None:
+        doc = replace(doc, id=document_id or doc.id, version_id=version_id or doc.version_id)
+    doc.metadata.setdefault('parser_version', f'docai:{__version__}')
+    return doc
 
 # %% #a7ab6234
 @delegates(aread_doc)

@@ -156,11 +156,12 @@ def _split_pages(d, splits):
     out = L()
     for i, sp in enumerate(splits):
         p0 = max(1, int(sp['start_page']))
-        p1 = int(splits[i+1]['start_page']) - 1 if i + 1 < len(splits) else d.n_pages
+        p1 = int(splits[i+1]['start_page']) - 1 if i + 1 < len(splits) else max(p.number for p in d.pages)
         seg_pages = L(p for p in d.pages if p0 <= p.number <= p1)
         if not seg_pages: continue
         title = str(sp.get('title') or f'{d.filename}#part-{i+1}')
-        out.append(Doc(id=f'{d.id}-p{p0}', filename=title, pages=seg_pages, metadata=dict(parent_id=d.id, start_page=p0, end_page=p1)))
+        out.append(Doc(id=f'{d.id}-p{p0}', filename=title, pages=seg_pages, metadata=dict(d.metadata, parent_id=d.id, start_page=p0, end_page=p1),
+            source_bytes=d.source_bytes, mime_type=d.mime_type, version_id=d.version_id))
     return out or L([d])
 
 # %% #d64dd368
@@ -174,7 +175,7 @@ async def asplit_doc(
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if d.n_pages <= 1: return L([d])
-    imgs = list(d.page_images().values())[:12] if mode == 'vision' else None
+    imgs = list(d.page_images([p.number for p in d.pages[:12]]).values()) if mode == 'vision' else None
     previews = '\n'.join(f'Page {p.number}: {norm_ws(p.text)[:240]}' for p in d.pages)
     prompt = f'Identify 1-based page numbers where each distinct document starts in this bundle.\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "..."}}]}}\n\n{previews}'
     res = await acall_llm(prompt, llm=llm, schema=dict, images=imgs)
