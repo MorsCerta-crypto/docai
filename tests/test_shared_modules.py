@@ -86,3 +86,30 @@ def test_validate_xlsx_blocks_macros_and_previews_visible():
         for info in src.infolist(): dst.writestr(info, src.read(info.filename))
         dst.writestr('xl/vbaProject.bin', b'macro')
     with pytest.raises(ValueError, match='Macro'): validate_xlsx(buf.getvalue())
+
+def test_pdf_conversion_preserves_document_and_rejects_active_packages():
+    from docai.office import docx_to_pdf, render_docx
+    from docai.read import read_doc
+    raw = render_docx('Letterhead Example')
+    pdf = docx_to_pdf(raw)
+    assert 'Letterhead Example' in read_doc(pdf,filename='check.pdf').text
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src,zipfile.ZipFile(buf,'w') as dst:
+        for info in src.infolist(): dst.writestr(info,src.read(info.filename))
+        dst.writestr('word/vbaProject.bin',b'macro')
+    with pytest.raises(ValueError): docx_to_pdf(buf.getvalue())
+
+@pytest.mark.asyncio
+async def test_visual_fields_only_process_missing_text():
+    from docai.extract import visual_fields
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new('RGB',(90,90),'black').save(image,format='PNG')
+    doc = Doc(filename='sample.pdf',pages=[Page(1,'Native'),Page(2,image=image.getvalue()),Page(3,status='empty')])
+    seen = []
+    async def vision(prompt,schema=None,images=None):
+        seen.extend(images)
+        return dict(text='Read from image')
+    result = await visual_fields(doc,dict,llm=vision)
+    assert result=={2:dict(text='Read from image')} and len(seen)==1
+    assert doc.pages[0].text=='Native' and not doc.pages[1].text

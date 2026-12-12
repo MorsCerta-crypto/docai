@@ -44,6 +44,8 @@ def extract_json(text:str)->Any:
 def schema_description(schema:Any)->str:
     "Render a compact JSON schema description for a dataclass, Pydantic model, callable, or dict."
     if schema is None: return ''
+    if schema is dict: return json.dumps(dict(type='object'))
+    if schema is list: return json.dumps(dict(type='array'))
     if isinstance(schema, dict): return json.dumps(schema, indent=2, ensure_ascii=False)
     if hasattr(schema, 'model_json_schema'): return json.dumps(schema.model_json_schema(), indent=2, ensure_ascii=False)
     if dataclasses.is_dataclass(schema):

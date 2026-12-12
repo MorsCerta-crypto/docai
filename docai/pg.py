@@ -90,13 +90,18 @@ async def pg_fetch(db:Any, sql:str, params:list)->list[_Record]:
         return [dict(r) for r in res.mappings().all()]
     raise TypeError(f'Unsupported database handle: {type(db).__name__}')
 
+# %% #87221217
+@dataclass(frozen=True)
+class _PgTables:
+    "Tables used for reading a document index."
+    units_table:str='document_units'
+    nodes_table:str='document_index_nodes'
+    docs_table:str='documents'
+
 # %% #eb53a654
 @dataclass(frozen=True)
-class PgSchema:
+class PgSchema(_PgTables):
     "Table and column mapping for `PostgresIndexStore`."
-    units_table:str='document_units' # Table holding searchable text units
-    nodes_table:str='document_index_nodes' # Table holding hierarchical tree nodes
-    docs_table:str='documents' # Table holding document records
     unit_id_col:str='id' # External string unit identifier column
     node_id_col:str='id' # External string tree-node identifier column
     node_type_col:str='' # Discriminator (`'unit'` vs `'node'`) for single-table schemas

@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## Unreleased
+
+`visual_fields` reads image-only pages through the caller's vision model and returns fields keyed by physical page. Native text and the document revision remain intact. JSON schema descriptions now accept the built-in dictionary and list types.
+
+`docx_to_pdf` checks the document package and runs LibreOffice in a fresh profile to preserve headers, styles and page layout.
+
+`PgSchema` keeps the public constructor and separates the names of index tables from their columns.
+
 ## 1.1.3
 
 - Preserve every physical PDF page, including blank and scanned pages, so late pages in long documents remain searchable and addressable.
