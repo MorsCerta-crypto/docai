@@ -148,19 +148,24 @@ def _pdf_styles():
 # %% #5f3fdfd0
 def _pdf_table(lines, start, styles, width):
     from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
     from reportlab.platypus import Paragraph, Table, TableStyle
-    i = start
-    rows = []
+    i, raw_rows = start, []
     while i < len(lines) and '|' in lines[i]:
         cols = [c.strip() for c in lines[i].strip().strip('|').split('|')]
-        if not all(re.match(r'^[:\- ]+$', c) for c in cols if c): rows.append([Paragraph(_pdf_inline(c), styles['Normal']) for c in cols])
+        if not all(re.match(r'^[:\- ]+$', c) for c in cols if c): raw_rows.append(cols)
         i += 1
-    if rows:
-        t = Table(rows, colWidths=[width / max(1, len(rows[0]))] * len(rows[0]), repeatRows=1, hAlign='LEFT')
-        t.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#E8EEF5')),
-            ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#B8C6D6')), ('VALIGN', (0, 0), (-1, -1), 'TOP')]))
-        return t, i
-    return None, i
+    if not raw_rows: return None, i
+    ncols = max(len(r) for r in raw_rows)
+    cell_st = ParagraphStyle('TableCell', parent=styles['Normal'], fontSize=9, leading=11, spaceAfter=0)
+    rows = [[Paragraph(_pdf_inline(c), cell_st) for c in r + [''] * (ncols - len(r))] for r in raw_rows]
+    weights = [max(4, min(48, max(len(re.sub(r'\*\*|~~|\*', '', r[j])) for r in raw_rows if j < len(r)))) for j in range(ncols)]
+    t = Table(rows, colWidths=[width * w / sum(weights) for w in weights], repeatRows=1, hAlign='LEFT')
+    t.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#E8EEF5')),
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#B8C6D6')), ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+        ('LEFTPADDING', (0, 0), (-1, -1), 4), ('RIGHTPADDING', (0, 0), (-1, -1), 4)]))
+    return t, i
 
 # %% #6b7f22b3
 def _pdf_paragraph(line, styles, first):
