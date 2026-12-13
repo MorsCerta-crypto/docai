@@ -107,16 +107,53 @@ def render_xlsx(
         wb[name][f'A1:{_col_letter(ncols)}{len(padded)}'] = padded
     return wb.to_bytes()
 
+# %% #4c9ad49d
+def _pdf_inline(text:str)->str:
+    from xml.sax.saxutils import escape
+    txt = escape(text)
+    txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', txt)
+    txt = re.sub(r'~~(.+?)~~', r'<strike>\1</strike>', txt)
+    return re.sub(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)', r'<i>\1</i>', txt)
+
+# %% #96a9bd80
+def _pdf_font()->str:
+    import reportlab
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.pdfmetrics import registerFontFamily
+    from reportlab.pdfbase.ttfonts import TTFont
+    reg = pdfmetrics.getRegisteredFontNames()
+    if 'Vera' in reg: return 'Vera'
+    fdir = Path(reportlab.__file__).parent / 'fonts'
+    faces = [('Vera', 'Vera.ttf'), ('VeraBd', 'VeraBd.ttf'), ('VeraIt', 'VeraIt.ttf'), ('VeraBI', 'VeraBI.ttf')]
+    if all((fdir / fn).is_file() for _, fn in faces):
+        for name, fn in faces: pdfmetrics.registerFont(TTFont(name, str(fdir / fn)))
+        registerFontFamily('Vera', normal='Vera', bold='VeraBd', italic='VeraIt', boldItalic='VeraBI')
+        return 'Vera'
+    if 'DejaVuSans' in reg: return 'DejaVuSans'
+    for path in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/Library/Fonts/DejaVuSans.ttf'):
+        if Path(path).is_file():
+            pdfmetrics.registerFont(TTFont('DejaVuSans', path))
+            return 'DejaVuSans'
+    return 'Helvetica'
+
+# %% #a2f03595
+def _pdf_styles():
+    from reportlab.lib.styles import getSampleStyleSheet
+    styles, font = getSampleStyleSheet(), _pdf_font()
+    bold = 'VeraBd' if font == 'Vera' else font
+    for name, st in styles.byName.items(): st.fontName = bold if name == 'Title' or name.startswith('Heading') else font
+    styles['Normal'].fontSize, styles['Normal'].leading, styles['Normal'].spaceAfter = 10, 14, 6
+    return styles
+
 # %% #5f3fdfd0
 def _pdf_table(lines, start, styles, width):
-    from xml.sax.saxutils import escape
     from reportlab.lib import colors
     from reportlab.platypus import Paragraph, Table, TableStyle
     i = start
     rows = []
     while i < len(lines) and '|' in lines[i]:
         cols = [c.strip() for c in lines[i].strip().strip('|').split('|')]
-        if not all(re.match(r'^[:\- ]+$', c) for c in cols if c): rows.append([Paragraph(escape(c), styles['Normal']) for c in cols])
+        if not all(re.match(r'^[:\- ]+$', c) for c in cols if c): rows.append([Paragraph(_pdf_inline(c), styles['Normal']) for c in cols])
         i += 1
     if rows:
         t = Table(rows, colWidths=[width / max(1, len(rows[0]))] * len(rows[0]), repeatRows=1, hAlign='LEFT')
@@ -127,14 +164,12 @@ def _pdf_table(lines, start, styles, width):
 
 # %% #6b7f22b3
 def _pdf_paragraph(line, styles, first):
-    from xml.sax.saxutils import escape
     from reportlab.platypus import Paragraph
     if m := re.match(r'^(#{1,3})\s+(.*)$', line):
         lvl = len(m.group(1))
         st = styles['Title' if lvl == 1 and first else f'Heading{min(lvl, 3)}']
-        return Paragraph(escape(m.group(2)), st)
-    txt = escape(re.sub(r'^\s*[-*]\s+', '• ', line))
-    return Paragraph(re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', txt), styles['Normal'])
+        return Paragraph(_pdf_inline(m.group(2)), st)
+    return Paragraph(_pdf_inline(re.sub(r'^\s*[-*]\s+', '• ', line)), styles['Normal'])
 
 # %% #43f093b7
 def _check_docx(content):
@@ -185,22 +220,20 @@ def render_pdf(
 )->bytes:
     "Render Markdown or a structured bundle to A4 PDF bytes via ReportLab (`docai[pdf]`)."
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import SimpleDocTemplate, Spacer
-    styles = getSampleStyleSheet()
-    styles['Normal'].fontSize, styles['Normal'].leading, styles['Normal'].spaceAfter = 10, 14, 6
+    from reportlab.platypus import PageBreak, SimpleDocTemplate, Spacer
+    styles = _pdf_styles()
     doc_title = title or (src.get('title') if isinstance(src, dict) else 'Document') or 'Document'
-    lines, story, i = _bundle_to_markdown(src).splitlines(), [], 0
+    raw_md = _bundle_to_markdown(src).replace('\r\n', '\n').replace('\f', '\n<!-- pagebreak -->\n')
+    lines, story, i = raw_md.split('\n'), [], 0
     while i < len(lines):
         line = lines[i].rstrip()
-        if not line.strip():
-            i += 1
-            continue
         if '|' in line and i + 1 < len(lines) and re.match(r'^\s*\|?[\s:|-]+\|?\s*$', lines[i+1]):
             table, i = _pdf_table(lines, i, styles, A4[0] - 112)
             if table is not None: story.extend([table, Spacer(1, 8)])
             continue
-        story.append(_pdf_paragraph(line, styles, not story))
+        if line.strip() == '<!-- pagebreak -->':
+            if story and not isinstance(story[-1], PageBreak): story.append(PageBreak())
+        elif line.strip(): story.append(_pdf_paragraph(line, styles, not story))
         i += 1
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=56, rightMargin=56, topMargin=50, bottomMargin=50, title=str(doc_title)).build(story)
