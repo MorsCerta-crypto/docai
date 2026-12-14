@@ -61,7 +61,7 @@ answer = pdf.ask("What fire-rating applies to Zone B?", llm="claude-sonnet-4-6",
 
 ## Architecture (numbered notebooks)
 
-`docai` is built with `fastship` from 14 library notebooks. Runtime module imports follow the notebook order (`00_core` has no internal imports):
+`docai` is built with `fastship` from 13 library notebooks. Runtime module imports follow the notebook order (`00_core` has no internal imports):
 
 | Notebook | Module | Purpose |
 |--- |--- |--- |
@@ -78,8 +78,7 @@ answer = pdf.ask("What fire-rating applies to Zone B?", llm="claude-sonnet-4-6",
 | `09_review.ipynb` | `docai.review` | Multi-step checklist reviews (`text`/`vision`, German BGB/VOB &amp; FIDIC templates), register &amp; precedence |
 | `10_cli.ipynb` | `docai.cli` | `fastcore.script` CLI (`docai`) and `mcpmini` MCP server (`docai-mcp`) |
 | `11_pg.ipynb` | `docai.pg` | PostgreSQL navigation, lexical search, permissions, and source revisions |
-| `12_skill.ipynb` | `docai.skill` | Pyskill guidance exported as the module docstring |
 
 ## LLM skill &amp; documentation
 
-`docai` exports its pyskill guidance from `12_skill.ipynb` into `docai.skill` (`doc(docai.skill)`) and publishes full documentation and `llms.txt` via `fastship` (`ship-docs`).
+`docai` provides its hand-written pyskill module in `docai/skill.py` (`doc(docai.skill)`) and publishes full documentation and `llms.txt` via `fastship` (`ship-docs`).
