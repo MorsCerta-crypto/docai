@@ -187,24 +187,35 @@ def _split_pages(d, splits):
     return out or L([d])
 
 # %% #d64dd368
+def _split_window_prompt(win, targets, ctx_nums):
+    previews = '\n'.join(f'Page {p.number}{" (context)" if p.number in ctx_nums else ""}: {norm_ws(p.text)[:240]}' for p in win)
+    scope = f' Only report start pages within {[p.number for p in targets]}.' if ctx_nums else ''
+    return f'Identify 1-based page numbers where each distinct document starts in this bundle.{scope}\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "..."}}]}}\n\n{previews}'
+
 async def asplit_doc(
     doc:Doc|str|Path|bytes, # Multi-document bundle to split
     *,
     llm:str|Callable, # LLM callable or `fastllm` model name
     mode:Mode='text', # `"text"` or `"vision"` boundary detection
+    batch_size:int=12, # Target pages inspected per LLM call
+    overlap:int=1, # Leading context pages carried from the previous batch
 )->L:
-    "Split a multi-document bundle into separate `Doc` objects by detecting document start pages."
+    "Split a multi-document bundle into separate `Doc` objects using overlapping page batches."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if d.n_pages <= 1: return L([d])
-    imgs = list(d.page_images([p.number for p in d.pages[:12]]).values()) if mode == 'vision' else None
-    previews = '\n'.join(f'Page {p.number}: {norm_ws(p.text)[:240]}' for p in d.pages)
-    prompt = f'Identify 1-based page numbers where each distinct document starts in this bundle.\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "..."}}]}}\n\n{previews}'
-    res = await acall_llm(prompt, llm=llm, schema=dict, images=imgs)
-    splits = sorted((s for s in (res.get('splits') or []) if str(s.get('start_page', '')).isdigit()),
-        key=lambda s: int(s['start_page']))
-    if not splits: return L([d])
-    return _split_pages(d, splits)
+    step, ov, by_page = max(1, int(batch_size)), max(0, int(overlap)), {}
+    for start in range(0, len(d.pages), step):
+        ctx, targets = list(d.pages[max(0, start - ov):start]), list(d.pages[start:start + step])
+        win = [*ctx, *targets]
+        imgs = list(d.page_images([p.number for p in win]).values()) if mode == 'vision' else None
+        res = await acall_llm(_split_window_prompt(win, targets, {p.number for p in ctx}), llm=llm, schema=dict, images=imgs)
+        allowed = {p.number for p in targets}
+        for s in (res.get('splits') or []):
+            if str(s.get('start_page', '')).isdigit() and (pn := int(s['start_page'])) in allowed and pn not in by_page:
+                by_page[pn] = dict(s, start_page=pn)
+    return _split_pages(d, [by_page[k] for k in sorted(by_page)]) if by_page else L([d])
+
 
 # %% #d2f11f46
 @delegates(asplit_doc)

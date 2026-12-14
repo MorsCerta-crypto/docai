@@ -21,12 +21,14 @@ from typing import Any, Callable
 from fastcore.basics import patch
 from fastcore.meta import delegates
 from .core import path_categories, stable_id
+from .index import wants_page_image
 from .search import search_origin
 from .tree import DocIndex
 from .read import aload_page_image
 
 _Record = dict[str, Any]
 _Where = list[str]
+
 
 # %% #d4fb279b
 _TERM_RE = re.compile(r'[a-zA-Z0-9äöüÄÖÜß]+')
@@ -149,7 +151,8 @@ def unit_tsv(self:PgSchema, alias:str='u')->str:
 @patch
 def node_tsv(self:PgSchema, alias:str='n')->str:
     if self.node_tsv_col: return f'{alias}.{self.node_tsv_col}'
-    return f"to_tsvector('{self.lang}', COALESCE({alias}.title, '') || ' ' || COALESCE({alias}.summary, '') || ' ' || COALESCE({alias}.text, ''))"
+    return f"to_tsvector('{self.lang}', COALESCE({alias}.title, '') || ' ' || COALESCE({alias}.summary, '') || ' ' || COALESCE({alias}.key_items::text, '') || ' ' || COALESCE({alias}.text, ''))"
+
 
 # %% #25e5f5cd
 @patch
@@ -256,12 +259,15 @@ def _search_condition(self:PostgresIndexStore, q, params):
     n_type = f"n.{s.node_type_col}='node' AND " if s.node_type_col else ''
     node_hit = f"""EXISTS (SELECT 1 FROM {s.nodes_table} n WHERE {n_tenant}{n_type}n.document_id=u.document_id
         AND jsonb_exists(n.unit_ids, u.{s.unit_id_col}) AND ({s.node_tsv('n')} @@ websearch_to_tsquery('{s.lang}', ${q_idx})
+        OR COALESCE(n.summary, '') ILIKE '%' || ${q_idx} || '%' OR COALESCE(n.key_items::text, '') ILIKE '%' || ${q_idx} || '%'
         OR word_similarity(${q_idx}, n.title) > {self.thresh}))"""
-    extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'", node_hit)
-    rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, u.text), CASE WHEN {node_hit} THEN 0.8 ELSE 0.0 END)"
+    extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"COALESCE(u.summary, '') ILIKE '%' || ${q_idx} || '%'",
+        f"d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'", node_hit)
+    rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, COALESCE(NULLIF(u.text, ''), u.summary, '')), CASE WHEN {node_hit} THEN 0.8 ELSE 0.0 END)"
     cond, rank_sql = fts_sql(q, params, lang=s.lang, tsv_col=s.unit_tsv('u'), title_col=f'u.{s.unit_heading_col}',
         thresh=self.thresh, extra_conds=extra, extra_rank=rank_tail)
     return cond, rank_sql
+
 
 # %% #7c5951a9
 def _search_hit(r, query):
@@ -269,9 +275,10 @@ def _search_hit(r, query):
     cats = [r['category']] if r.get('category') else list(path_categories(fname))
     hit = dict(unit_id=str(r['uid']), document_id=str(r['document_id']), filename=fname,
         locator=str(r.get('locator') or ''), origin=search_origin(query, r.get('text') or '', r.get('summary') or ''),
-        score=float(r.get('score') or 0.0), snippet=' '.join(str(r.get('text') or '').split())[:280], categories=cats)
+        score=float(r.get('score') or 0.0), snippet=' '.join(str(r.get('text') or r.get('summary') or '').split())[:280], categories=cats)
     if 'row_id' in r: hit['row_id'] = r['row_id']
     return hit
+
 
 # %% #5d6e4877
 @patch
@@ -451,8 +458,8 @@ def _read_unit(r, offset, limit):
 
 # %% #b1504d13
 @patch
-async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool=False)->list[_Record]:
-    "Read original units by ID with optional neighbor `context` and lazy `image_loader` for `mode='vision'`."
+async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool|str=False)->list[_Record]:
+    "Read original units by ID with optional neighbor `context` and lazy `image_loader` (`True`, `False`, or `'auto'`)."
     if not unit_ids: return []
     params, wheres, empty = self._base(alias='u', kind='unit')
     if empty: return []
@@ -462,11 +469,12 @@ async def read(self:PostgresIndexStore, unit_ids:list[str], *, offset:int=0, lim
     out = []
     for r in rows:
         item = _read_unit(r, offset, limit)
-        if include_image and self.image_loader is not None and r.get('page') is not None:
+        if wants_page_image(include_image, item) and self.image_loader is not None and r.get('page') is not None:
             img = await aload_page_image(self.image_loader, item['document_id'], int(r['page']), item['version_id'])
             if img: item['image'] = img
         out.append(item)
     return out
+
 
 # %% #df51f62c
 @patch

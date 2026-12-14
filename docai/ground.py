@@ -13,10 +13,11 @@ Docs: https://MorsCerta-crypto.github.io/docai/ground.md"""
 # %% auto #0
 __all__ = ['OCR_WORD_CONFIDENCE', 'find_fuzzy_span', 'verify_quote', 'locate_quote', 'field_matches', 'GroundedResult',
            'aextract_grounded', 'extract_grounded', 'reconcile_pages', 'VisualPage', 'read_visual_page',
-           'read_visual_pages', 'visual_prompt', 'detail_regions', 'crop_image_region', 'normalize_ocr_language']
+           'read_visual_pages', 'visual_prompt', 'detail_regions', 'crop_image_region', 'VisionEvidence',
+           'normalize_bbox', 'verify_vision_evidence', 'crop_normalized_bbox', 'normalize_ocr_language']
 
 # %% #64468859
-import asyncio, base64, csv, difflib, io, json, os, re, subprocess
+import asyncio, base64, csv, difflib, io, json, math, os, re, subprocess
 from statistics import median
 from PIL import Image, ImageOps
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from .llm import acall_llm
 from .read import normalize_ocr_language
 
 _all_ = ['normalize_ocr_language']
+
 
 # %% #2f6c0fcd
 def find_fuzzy_span(
@@ -323,3 +325,91 @@ def crop_image_region(image:bytes|dict, box:tuple[int,int,int,int], kind:str='de
     page_no = image.get('page', 1) if isinstance(image, dict) else 1
     return dict(data_url='data:image/png;base64,' + base64.b64encode(stream.getvalue()).decode('ascii'),
         mime_type='image/png', page=page_no, box=clamped, context=kind)
+
+# %% #1ba3cf60
+@dataclass
+class VisionEvidence:
+    "Cloud-verifiable visual citation bound to a physical page, original revision, and optional normalized bbox."
+    page:int
+    revision_id:str=''
+    bbox:tuple[float,float,float,float]|None=None
+    quote:str=''
+    verified:bool=False
+    reason:str=''
+    source_mode:str='vision'
+    document_id:str=''
+    unit_id:str=''
+
+# %% #c6f782d6
+def normalize_bbox(
+    bbox:Any, # Sequence `[x0, y0, x1, y1]` or dict `{x0, y0, x1, y1}` in `[0.0, 1.0]`
+)->tuple[float,float,float,float]|None:
+    "Validate and normalize a page bounding box into `(x0, y0, x1, y1)` floats within `[0, 1]`."
+    if bbox is None: return None
+    vals = [bbox.get(k) for k in ('x0', 'y0', 'x1', 'y1')] if isinstance(bbox, dict) else (list(bbox) if isinstance(bbox, (list, tuple)) else [])
+    if len(vals) != 4: return None
+    try: x0, y0, x1, y1 = (float(v) for v in vals)
+    except (TypeError, ValueError): return None
+    if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (x0, y0, x1, y1)) or x0 >= x1 or y0 >= y1: return None
+    return (round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6))
+
+# %% #9f4ee337
+def _coerce_vision_evidence(evidence)->tuple[VisionEvidence,Any]:
+    if isinstance(evidence, VisionEvidence): return evidence, evidence.bbox
+    p, box = str(evidence.get('page', '')).strip(), evidence.get('bbox') if evidence.get('bbox') is not None else evidence.get('bounding_box')
+    rev = str(evidence.get('revision_id') or evidence.get('version_id') or '')
+    return VisionEvidence(int(p) if p.lstrip('-').isdigit() else 0, rev, box, str(evidence.get('quote') or ''), False, '', 'vision',
+        str(evidence.get('document_id') or ''), str(evidence.get('unit_id') or '')), box
+
+def _find_viewed_unit(viewed_units, page_no, document_id=''):
+    for u in viewed_units or ():
+        p = _unit_field(u, 'page', _unit_field(u, 'number', None))
+        if p == page_no and (not document_id or str(_unit_field(u, 'document_id', '')) in ('', str(document_id))): return u
+
+def _has_visual_unit(unit)->bool:
+    meta = _unit_field(unit, 'metadata', {}) or {}
+    return bool(_unit_field(unit, 'image', None)) or str(_unit_field(unit, 'read_status', '') or meta.get('render_mode', '')) in ('vision_only', 'vision')
+
+
+# %% #2f55346b
+def verify_vision_evidence(
+    evidence:dict|VisionEvidence, # Proposed citation with `page`, optional `revision_id`, `bbox`, and `quote`
+    viewed_units:list, # Units or `Page` objects actually shown to the model
+    *,
+    revision_id:str='', # Expected immutable revision identifier
+    min_ratio:float=0.65, # Minimum fuzzy match ratio when checking a quote against native page text
+)->VisionEvidence:
+    "Verify a vision citation against viewed pages, revision, normalized bbox, and native text without local OCR."
+    ev, raw_bbox = _coerce_vision_evidence(evidence)
+    norm_box = normalize_bbox(raw_bbox)
+    if raw_bbox is not None and norm_box is None:
+        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'invalid_bbox', 'vision', ev.document_id, ev.unit_id)
+    unit = _find_viewed_unit(viewed_units, ev.page, ev.document_id)
+    if unit is None:
+        return VisionEvidence(ev.page, ev.revision_id, norm_box, ev.quote, False, 'page_not_viewed', 'vision', ev.document_id, ev.unit_id)
+    unit_rev = str(_unit_field(unit, 'version_id', '') or _unit_field(unit, 'revision_id', ''))
+    expected_rev = revision_id or ev.revision_id
+    if expected_rev and unit_rev and expected_rev != unit_rev:
+        return VisionEvidence(ev.page, ev.revision_id, norm_box, ev.quote, False, 'revision_mismatch', 'vision', ev.document_id, ev.unit_id)
+    rev, doc_id = unit_rev or expected_rev, ev.document_id or str(_unit_field(unit, 'document_id', ''))
+    uid, text = ev.unit_id or str(_unit_field(unit, 'id', '') or _unit_field(unit, 'unit_id', '')), str(_unit_field(unit, 'text', '') or '')
+    if ev.quote and text.strip():
+        ok = verify_quote(text, ev.quote, min_ratio=min_ratio) is not None
+        return VisionEvidence(ev.page, rev, norm_box, ev.quote, ok, 'verified_native_text' if ok else 'quote_not_found', 'vision', doc_id, uid)
+    if not _has_visual_unit(unit) and not text.strip():
+        return VisionEvidence(ev.page, rev, norm_box, ev.quote, False, 'no_visual_evidence', 'vision', doc_id, uid)
+    return VisionEvidence(ev.page, rev, norm_box, ev.quote, True, 'verified_vision_bbox' if norm_box else 'verified_vision_page', 'vision', doc_id, uid)
+
+# %% #6e6fe910
+def crop_normalized_bbox(
+    image:bytes|dict, # Original page image (`bytes` or `data_url` dict)
+    bbox:Any, # Normalized `[x0, y0, x1, y1]` box in `[0, 1]`
+    kind:str='evidence', # Context label stored on the returned crop dict
+)->dict[str,Any]:
+    "Crop a normalized `[0, 1]` bounding box from `image` into a PNG `data_url` detail dict."
+    norm = normalize_bbox(bbox)
+    if norm is None: raise ValueError('Invalid normalized bounding box')
+    with Image.open(io.BytesIO(_raw_img_bytes(image))) as orig:
+        x0, y0 = int(norm[0] * orig.width), int(norm[1] * orig.height)
+        x1, y1 = max(x0 + 1, int(norm[2] * orig.width)), max(y0 + 1, int(norm[3] * orig.height))
+    return crop_image_region(image, (x0, y0, x1, y1), kind=kind)
