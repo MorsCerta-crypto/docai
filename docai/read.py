@@ -15,8 +15,8 @@ __all__ = ['NamedFile', 'ImageQuality', 'DEFAULT_MISTRAL_OCR_BASE', 'DEFAULT_MIS
            'ArchiveInspection', 'inspect_archive', 'decode_text', 'strip_html', 'parse_email_bytes',
            'extract_msg_fallback', 'expand_container', 'text_quality', 'prepare_image', 'chunk_image', 'VisionConfig',
            'cap_image_bytes', 'prepare_vision_images', 'render_pages', 'render_page_image', 'read_xlsx_doc',
-           'read_docx_doc', 'mistral_ocr', 'make_mistral_ocr', 'normalize_ocr_language', 'aload_page_image',
-           'aread_doc', 'read_doc']
+           'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc', 'mistral_ocr', 'make_mistral_ocr',
+           'normalize_ocr_language', 'aload_page_image', 'aread_doc', 'read_doc']
 
 # %% #216ab18e
 import asyncio, base64, inspect, io, math, mimetypes, os, re, shutil, stat, subprocess, tempfile, zipfile
@@ -403,37 +403,92 @@ def render_page_image(
     return None
 
 # %% #06ffe573
-def _sheet_markdown(sh, max_rows:int=200, max_cols:int=30)->str:
-    if hasattr(sh, 'to_markdown'): return sh.to_markdown(max_rows=max_rows, max_cols=max_cols)
-    rng = sh.used_range
-    if rng is None: return ''
-    rows = [r[:max_cols] for r in rng.values[:max_rows]]
-    if not rows: return ''
-    hdr = '| ' + ' | '.join('' if v is None else str(v) for v in rows[0]) + ' |'
-    sep = '| ' + ' | '.join('---' for _ in rows[0]) + ' |'
-    body = ['| ' + ' | '.join('' if v is None else str(v) for v in r) + ' |' for r in rows[1:]]
-    return '\n'.join([hdr, sep, *body])
+def _sheet_markdown(sh, max_rows:int=200, max_cols:int=30)->str: return sh.to_markdown(max_rows=max_rows, max_cols=max_cols)
 
 # %% #412fd8b9
+def _open_xlsx(src:bytes|bytearray|str|Path):
+    from oxl import Workbook
+    if isinstance(src, Workbook): return src
+    if isinstance(src, (bytes, bytearray)): return Workbook.from_bytes(bytes(src))
+    return Workbook.open(src)
+
 def read_xlsx_doc(
     content:bytes, # Raw `.xlsx` bytes
     filename:str='workbook.xlsx', # Display filename
     doc_id:str|None=None, # Optional stable ID
+    *,
+    max_rows:int=200, # Maximum preview rows per sheet in Markdown
+    max_cols:int=30, # Maximum preview columns per sheet in Markdown
 )->Doc:
-    "Read an `.xlsx` workbook natively via `oxl`, creating one `Page` per worksheet."
-    from oxl import Workbook
-    wb = Workbook.from_bytes(content)
+    "Read an `.xlsx` workbook natively via `oxl`, creating one `Page` per worksheet with full streaming metadata."
+    wb = _open_xlsx(content)
     pages, outline = L(), []
     for idx, name in enumerate(wb.sheets, 1):
         sh = wb[name]
-        md_txt = _sheet_markdown(sh)
-        pages.append(Page(number=idx, text=md_txt, locator=f'Sheet: {name}', heading=name,
-            metadata=dict(sheet=name, dimension=sh.dimension)))
+        st, tables = sh.stats(), sh.detect_tables()
+        md_txt = _sheet_markdown(sh, max_rows=max_rows, max_cols=max_cols)
+        truncated = st['rows'] > max_rows or st['cols'] > max_cols
+        page_meta = dict(sheet=name, dimension=st['dimension'], total_rows=st['rows'], total_cols=st['cols'],
+            non_empty_cells=st['non_empty_cells'], formula_cells=st['formula_cells'], truncated=truncated,
+            tables=[dict(t, source=f"{name}!{t['ref']}") for t in tables], columns=st['columns'])
+        pages.append(Page(number=idx, text=md_txt, locator=f'Sheet: {name}', heading=name, metadata=page_meta))
         outline.append(dict(level=1, title=name, page=idx))
-    meta = dict(reader='oxl', sheets=list(wb.sheets))
-    if hasattr(wb, 'overview'): meta['overview'] = wb.overview()
+    meta = dict(reader='oxl', sheets=list(wb.sheets), truncated=any(p.metadata['truncated'] for p in pages), overview=wb.overview())
     return Doc(id=doc_id or '', filename=filename, pages=pages, outline=outline,
         metadata=meta, source_bytes=content, mime_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+# %% #d12ec820
+def read_xlsx_tables(
+    src:bytes|bytearray|str|Path, # Raw `.xlsx` bytes, file path, or `oxl.Workbook`
+    *,
+    sheets:list[str]|None=None, # Optional subset of worksheet names to inspect
+    include_rows:bool=False, # Stream matching rows with cell-level provenance for each detected table
+    row_limit:int|None=None, # Optional per-table row cap when `include_rows=True`
+)->list[dict]:
+    "Extract full streaming table structures, control sums, and cell provenance from `.xlsx` sheets via `oxl`."
+    wb = _open_xlsx(src)
+    selected = list(sheets) if sheets is not None else list(wb.sheets)
+    out = []
+    for name in selected:
+        sh = wb[name]
+        st, detected = sh.stats(), sh.detect_tables()
+        tables = []
+        for tbl in detected:
+            entry = dict(tbl, source=f"{name}!{tbl['ref']}")
+            if include_rows:
+                q = sh.query(region=tbl['ref'], limit=row_limit)
+                entry.update(rows=q['rows'], total_matched=q['total_matched'], truncated=q['truncated'])
+            tables.append(entry)
+        out.append(dict(sheet=name, dimension=st['dimension'], total_rows=st['rows'], total_cols=st['cols'],
+            non_empty_cells=st['non_empty_cells'], formula_cells=st['formula_cells'], columns=st['columns'], tables=tables))
+    return out
+
+# %% #2de91932
+def query_xlsx_table(
+    src:bytes|bytearray|str|Path, # Raw `.xlsx` bytes, file path, or `oxl.Workbook`
+    sheet:str, # Worksheet name
+    *,
+    region:str|None=None, # Optional A1 table region (defaults to full sheet)
+    select:list[str]|None=None, # Optional projected column names or letters
+    filters:list[tuple]|None=None, # Optional `(column, op, value)` filter tuples
+    group_by:list[str]|None=None, # Optional grouping columns
+    aggs:list[dict]|None=None, # Optional aggregation specs `[{"column": ..., "op": ..., "alias": ...}]`
+    columns:list[str]|None=None, # Fast column slice via `read_columns` when no query filters/aggregations are set
+    row_start:int|None=None, # Optional 1-based start row for `columns` slices
+    row_end:int|None=None, # Optional 1-based end row for `columns` slices
+    limit:int|None=None, # Optional row limit for query results
+    offset:int=0, # Optional row offset for query results
+)->dict[str,Any]:
+    "Query, filter, aggregate, or column-slice a large `.xlsx` worksheet in Rust with cell-level provenance."
+    sh = _open_xlsx(src)[sheet]
+    st = sh.stats()
+    if columns is not None and not any((region, filters, group_by, aggs)):
+        res = sh.read_columns(list(columns), row_start=row_start, row_end=row_end)
+    else: res = sh.query(region=region, select=select, filters=filters, group_by=group_by, aggs=aggs, limit=limit, offset=offset)
+    span = region or st['dimension'] or ''
+    res['source'] = f'{sheet}!{span}' if span else sheet
+    res['stats'] = dict(total_rows=st['rows'], total_cols=st['cols'], formula_cells=st['formula_cells'])
+    return res
 
 # %% #09b99e5c
 def read_docx_doc(

@@ -82,29 +82,39 @@ def _col_letter(n:int)->str:
         out = chr(65 + rem) + out
     return out
 
-# %% #b81cff55
-def _empty_multi_sheet_xlsx(names:list[str])->bytes:
-    from oxl import Workbook
-    wb = Workbook.new()
-    wb.rename_sheet(wb.sheets[0], names[0])
-    for name in names[1:]: wb.add_sheet(name)
-    return wb.to_bytes()
+# %% #a65fa2d4
+def _col_index(col:int|str)->int:
+    if isinstance(col, int): return col
+    idx = 0
+    for ch in str(col).strip().upper(): idx = idx * 26 + (ord(ch) - 64)
+    return idx
 
 # %% #bc508234
 def render_xlsx(
-    tables:dict[str,list], # Mapping of `{sheet_name: list_of_rows}`
+    tables:dict[str,list], # Mapping of `{sheet_name: list_of_rows}` (strings starting with `=` become formulas)
+    *,
+    formulas:dict[str,dict]|None=None, # Optional `{sheet_name: {cell_ref: formula}}` overrides
+    col_widths:dict[str,dict]|None=None, # Optional `{sheet_name: {col_idx_or_letter: width}}`
+    recalculate:bool=False, # Evaluate formulas in-process and cache `<v>` results before serializing
 )->bytes:
     "Deterministically render a `{sheet_name: rows}` mapping to `.xlsx` bytes via `oxl`."
-    from oxl import Workbook
-    safe_tables = [(re.sub(r'[:\\/?*\[\]]', '_', str(k))[:31] or f'Sheet{i}', list(v or [])) for i, (k, v) in enumerate(tables.items(), 1)]
-    if not safe_tables: return Workbook.new().to_bytes()
-    wb = Workbook.from_bytes(_empty_multi_sheet_xlsx([k for k, _ in safe_tables]))
-    for name, rows in safe_tables:
-        if not rows: continue
-        ncols = max(len(r) for r in rows)
-        if not ncols: continue
-        padded = [list(r) + [None] * (ncols - len(r)) for r in rows]
-        wb[name][f'A1:{_col_letter(ncols)}{len(padded)}'] = padded
+    from oxl import Workbook, e
+    safe = [(k, re.sub(r'[:\\/?*\[\]]', '_', str(k))[:31] or f'Sheet{i}', list(v or [])) for i, (k, v) in enumerate(tables.items(), 1)]
+    wb = Workbook.new()
+    if not safe: return wb.to_bytes()
+    wb.rename_sheet(wb.sheets[0], safe[0][1])
+    for _, name, _ in safe[1:]: wb.add_sheet(name)
+    for orig, name, rows in safe:
+        sh = wb[name]
+        if rows and (ncols := max(len(r) for r in rows)):
+            sh[f'A1:{_col_letter(ncols)}{len(rows)}'] = [list(r) + [None] * (ncols - len(r)) for r in rows]
+        for ref, expr in ((formulas or {}).get(orig) or (formulas or {}).get(name) or {}).items():
+            sh[ref] = expr if str(expr).startswith('=') else f'={expr}'
+        if widths := ((col_widths or {}).get(orig) or (col_widths or {}).get(name)):
+            ordered = sorted(widths.items(), key=lambda kv: _col_index(kv[0]))
+            cols_xml = [e.col(min=(i := _col_index(c)), max=i, width=float(w), customWidth=True) for c, w in ordered]
+            if cols_xml: sh.xml(e.cols(*cols_xml))
+    if recalculate: wb.recalculate()
     return wb.to_bytes()
 
 # %% #4c9ad49d
@@ -470,12 +480,13 @@ def validate_xlsx(
         empty=empty if scan_cells else None)
 
 # %% #a27135fe
-def _preview_rows(rng, max_rows, max_cols, max_cell_chars):
+def _preview_rows(source, max_rows, max_cols, max_cell_chars):
     def _cell(v):
         if v is None: return ''
         s = str(v)
         return s[:max_cell_chars - 1] + '…' if len(s) > max_cell_chars else s
-    rows = [[_cell(v) for v in row[:max_cols]] for row in rng.values[:max_rows]]
+    raw = source.values if hasattr(source, 'values') else source
+    rows = [[_cell(v) for v in row[:max_cols]] for row in raw[:max_rows]]
     while rows and not any(rows[-1]): rows.pop()
     if not rows: return []
     width = max(i for row in rows for i, cell in enumerate(row, 1) if cell)
@@ -491,15 +502,21 @@ def preview_xlsx_tables(
     max_cols:int=12, # Maximum columns per sheet
     max_cell_chars:int=256, # Maximum characters per cell string
 )->list[dict]:
-    "Validate an `.xlsx` workbook and extract bounded preview tables from visible sheets via `oxl`."
+    "Validate an `.xlsx` workbook and stream bounded preview tables from visible sheets via `oxl`."
     from oxl import Workbook
     info = validate_xlsx(data, max_bytes=max_bytes, scan_cells=False)
     wb = Workbook.from_bytes(data)
     visible = set(info.get('visible_sheets') or wb.sheets)
     tables = []
     for name in islice((s for s in wb.sheets if s in visible), max_sheets):
-        rng = wb[name].used_range
-        if rng is None: continue
-        rows = _preview_rows(rng, max_rows, max_cols, max_cell_chars)
-        if rows: tables.append(dict(name=name, rows=rows))
+        sh = wb[name]
+        st = sh.stats()
+        if not st['columns'] or not st['dimension']: continue
+        start_row = int(re.search(r'\d+', st['dimension'].split(':')[0]).group())
+        cols = [c['col_letter'] for c in st['columns'][:max_cols]]
+        sl = sh.read_columns(cols, row_start=start_row, row_end=start_row + max_rows - 1)
+        rows = _preview_rows([r['values'] for r in sl['rows']], max_rows, max_cols, max_cell_chars)
+        if rows:
+            tables.append(dict(name=name, rows=rows, total_rows=st['rows'], total_cols=st['cols'],
+                truncated=st['rows'] > max_rows or st['cols'] > max_cols))
     return tables

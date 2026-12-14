@@ -113,3 +113,51 @@ async def test_visual_fields_only_process_missing_text():
     result = await visual_fields(doc,dict,llm=vision)
     assert result=={2:dict(text='Read from image')} and len(seen)==1
     assert doc.pages[0].text=='Native' and not doc.pages[1].text
+
+
+def test_xlsx_truncation_metadata_full_tables_and_query():
+    from docai.read import query_xlsx_table, read_xlsx_doc, read_xlsx_tables
+    rows = [['Region', 'Amount']] + [['DE' if i % 2 == 0 else 'AT', i * 10] for i in range(1, 251)]
+    raw = render_xlsx({'Ledger': rows})
+    doc = read_xlsx_doc(raw, 'ledger.xlsx')
+    p = doc.pages[0]
+    assert 'truncated preview' in p.text
+    assert p.metadata['truncated'] is True and p.metadata['total_rows'] == 251 and p.metadata['total_cols'] == 2
+    assert p.metadata['tables'][0]['source'] == 'Ledger!A1:B251'
+    assert doc.metadata['truncated'] is True
+
+    tables = read_xlsx_tables(raw, include_rows=True, row_limit=3)
+    assert tables[0]['total_rows'] == 251 and tables[0]['columns'][1]['sum'] == sum(i * 10 for i in range(1, 251))
+    assert tables[0]['tables'][0]['rows'][0]['refs'] == ['Ledger!A2', 'Ledger!B2']
+
+    q = query_xlsx_table(raw, 'Ledger', filters=[('Region', '=', 'DE')], group_by=['Region'],
+        aggs=[dict(column='Amount', op='sum', alias='total')])
+    assert q['rows'][0]['values'] == ['DE', sum(i * 10 for i in range(2, 251, 2))]
+    assert q['source'] == 'Ledger!A1:B251' and q['stats']['total_rows'] == 251
+
+    col_slice = query_xlsx_table(raw, 'Ledger', columns=['Amount'], row_start=2, row_end=4)
+    assert [r['values'][0] for r in col_slice['rows']] == [10, 20, 30]
+    assert col_slice['rows'][0]['refs'] == ['Ledger!B2']
+
+    prev = preview_xlsx_tables(raw, max_rows=5, max_cols=2)
+    assert len(prev[0]['rows']) == 5 and prev[0]['truncated'] is True and prev[0]['total_rows'] == 251
+
+
+def test_xlsx_render_formulas_diff_roles_and_audit():
+    from oxl import Workbook
+    from docai.diff import audit_xlsx, diff_xlsx
+    b1 = render_xlsx({'Calc': [['Item', 'Net', 'Gross'], ['A', 100, None]]},
+        formulas={'Calc': {'C2': '=B2*1.19'}}, col_widths={'Calc': {1: 22, 'C': 14}}, recalculate=True)
+    wb = Workbook.from_bytes(b1)
+    assert wb['Calc']['C2'].value == 119 and '<cols>' in str(wb['Calc'].xml)
+    wb['Calc']['B2'] = 200
+    stale_bytes = wb.to_bytes()
+    assert any(m['ref'] == 'C2' for m in audit_xlsx(stale_bytes)['stale_mismatches'])
+
+    wb.recalculate()
+    diff = diff_xlsx(b1, wb.to_bytes(), include_audit=True)
+    by_ref = {(c['sheet'], c['ref']): c for c in diff['cells']}
+    assert by_ref[('Calc', 'B2')]['role'] == 'input' and by_ref[('Calc', 'B2')]['delta'] == 100
+    assert by_ref[('Calc', 'C2')]['role'] == 'formula_cascade'
+    assert diff['roles']['input'] == 1 and diff['roles']['formula_cascade'] == 1
+    assert diff['audit']['stale_mismatches'] == []
