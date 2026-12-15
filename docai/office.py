@@ -124,7 +124,7 @@ def _prices_to_markdown(prices:dict, lbl:dict, lang:str='de')->str:
 # %% #1f3b64c2
 def _bundle_to_markdown(src:str|dict, *, lang:str='de', labels:dict|None=None, include_open_items:bool=False)->str:
     if isinstance(src, str) or (isinstance(src, dict) and isinstance(src.get('ops'), list)): return _clean_text(src)
-    lbl = {**_BUNDLE_LABELS.get(lang, _BUNDLE_LABELS['de']), **(labels or {})}
+    lbl = {**_BUNDLE_LABELS.get(lang, _BUNDLE_LABELS['de']), **(src.get('labels') or {}), **(labels or {})}
     parts = [p for p in (f"# {_clean_text(src['title'])}" if src.get('title') else '',
         f"*{_clean_text(src['subtitle'])}*" if src.get('subtitle') else '', f"> **{lbl['draft']}**" if src.get('draft') else '') if p]
     parts += [f"**{lbl[k]}:** {v}" for k in ('author', 'company', 'buyer', 'deadline') if (v := _clean_text(src.get(k)))]

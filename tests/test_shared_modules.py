@@ -218,3 +218,10 @@ def test_pdf_acroform_detect_and_fill():
     filled, diffs = fill_form('formblatt124.pdf', buf.getvalue(), plan, {plan['fields'][0]['id']: 'Ingenieur GmbH'})
     assert diffs[0]['new_value'] == 'Ingenieur GmbH'
     assert PdfReader(io.BytesIO(filled)).get_fields()['company_name']['/V'] == 'Ingenieur GmbH'
+
+
+def test_bundle_to_markdown_honors_inline_src_labels():
+    from docai.office import _bundle_to_markdown
+    md = _bundle_to_markdown(dict(title='Schriftsatz', company='Musterkanzlei', references=['§ 4 KSchG'],
+        labels=dict(company='Kanzlei', references='Quellen und Belege')))
+    assert '**Kanzlei:** Musterkanzlei' in md and '## Quellen und Belege' in md
