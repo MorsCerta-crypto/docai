@@ -47,7 +47,21 @@ _CHECKLIST_TEMPLATES = (
         description='Priority of Documents (Sub-Clause 1.5), Particular Conditions, Employer Requirements, Delay Damages and Variations.',
         questions=[
             dict(id='fidic-1', priority='high', instruction='Welche Rangfolge gilt gemäß Sub-Clause 1.5 und Particular Conditions?', criteria='Abweichungen vom Red/Yellow/Silver Book belegen.'),
-            dict(id='fidic-2', priority='high', instruction='Welche Delay Damages, Liability Caps und Time-Bar-Fristen (Sub-Clause 20.1 / 20.2) gelten?', criteria='Fristen, Prozentsätze und Haftungsausschlüsse wörtlich zitieren.')]))
+            dict(id='fidic-2', priority='high', instruction='Welche Delay Damages, Liability Caps und Time-Bar-Fristen (Sub-Clause 20.1 / 20.2) gelten?', criteria='Fristen, Prozentsätze und Haftungsausschlüsse wörtlich zitieren.')]),
+    dict(key='evb_it', title='EVB-IT / Software- und IT-Vertrag',
+        description='Vertragstyp/Rangfolge, Nutzungsrechte/IP, Open-Source, Datenschutz/AVV, Informationssicherheit, SLA und Haftung.',
+        questions=[
+            dict(id='evb-1', priority='high', instruction='Welcher EVB-IT-Vertragstyp und welche Rangfolge (inkl. AGB-Ausschluss) gelten bei Widersprüchen?', criteria='EVB-IT-Typ (Erstellung, System, Pflege, Cloud), Rangfolgeklausel und Vertragsbestandteile belegen.'),
+            dict(id='evb-2', priority='high', instruction='Welche Nutzungsrechte, IP-Übertragungen, Quellcode-Pflichten und Open-Source-Regeln sind vereinbart?', criteria='Ausschließliche vs. einfache Rechte, vorbestehende IP, Quellcode-Herausgabe und OSS-Auflagen dokumentieren.'),
+            dict(id='evb-3', priority='high', instruction='Welche Datenschutz- (AVV/DSGVO), Sicherheits- (ISO 27001/BSI) und Hosting-Pflichten gelten?', criteria='AVV, EU-Hosting, Zertifizierungen, Sicherheitsüberprüfungen (Ü1/Ü2) und Unterauftragnehmer-Regeln belegen.'),
+            dict(id='evb-4', priority='high', instruction='Welche SLAs, Verfügbarkeiten, Pönalen, Abnahmefristen und Haftungsobergrenzen sind vereinbart?', criteria='SLA-Kennzahlen, Service-Credits, Haftung bei leichter Fahrlässigkeit und Mitwirkungspflichten zitieren.')]),
+    dict(key='hoai', title='HOAI-Planungs- und Ingenieurvertrag',
+        description='Leistungsphasen 1–9, Stufenbeauftragung, Honorarermittlung, Berufshaftpflicht, Urheberrecht und Bauzeitverlängerung.',
+        questions=[
+            dict(id='hoai-1', priority='high', instruction='Welche Leistungsphasen (LPh 1–9), Besondere Leistungen und Stufenbeauftragungs-Klauseln gelten?', criteria='Leistungsumfang, Abrufvorbehalt bei Stufenbeauftragung und Ausgleichsansprüche bei Nichtabruf dokumentieren.'),
+            dict(id='hoai-2', priority='high', instruction='Wie werden Honorar, anrechenbare Kosten, Honorarzone, Umbauzuschlag und Nebenkosten berechnet?', criteria='Honorarparameter, Baukostenobergrenze als Beschaffenheitsvereinbarung und Nachtragsvergütung belegen.'),
+            dict(id='hoai-3', priority='high', instruction='Welche Haftungsobergrenzen, Berufshaftpflicht-Deckungssummen und Gewährleistungsfristen gelten?', criteria='Geforderte Deckungssummen für Personen- und Sach-/Vermögensschäden sowie Abweichungen vom BGB belegen.'),
+            dict(id='hoai-4', priority='high', instruction='Welche Regelungen zu Urheber-/Nutzungsrechten, Terminen, Vertragsstrafen und Bauzeitverlängerung gelten?', criteria='Änderungsrechte, Vertragsstrafen-Obergrenzen und Vergütung bei verzögerter Bauzeit wörtlich zitieren.')]))
 
 # %% #076c613c
 def checklist_templates()->list[_Record]:

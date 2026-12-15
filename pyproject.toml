@@ -31,7 +31,7 @@ office = [
     "oxl>=0.2.2",
     "defusedxml>=0.7",
 ]
-pdf = ["reportlab>=4"]
+pdf = ["reportlab>=4", "pypdf>=5"]
 mcp = ["mcpmini>=0.0.5"]
 postgres = ["asyncpg>=0.30"]
 all = ["docai[llm,ocr,office,pdf,mcp,postgres]"]

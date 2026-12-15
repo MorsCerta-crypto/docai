@@ -161,3 +161,60 @@ def test_xlsx_render_formulas_diff_roles_and_audit():
     assert by_ref[('Calc', 'C2')]['role'] == 'formula_cascade'
     assert diff['roles']['input'] == 1 and diff['roles']['formula_cascade'] == 1
     assert diff['audit']['stale_mismatches'] == []
+
+
+def test_quill_delta_and_german_bundle_export():
+    import json
+    from oxml import Document as OxmlDoc
+    from docai.office import quill_delta_to_markdown, render_docx, render_pdf
+    from docai.read import read_doc
+    delta = {'ops': [
+        {'insert': 'Leistungskonzept'}, {'insert': '\n', 'attributes': {'header': 2}},
+        {'insert': 'Wir liefern '}, {'insert': 'ISO-konform', 'attributes': {'bold': True}}, {'insert': ' [ID=fe4a8a5779504aed9f568d73fe75eed3].\n'},
+        {'insert': 'Punkt A'}, {'insert': '\n', 'attributes': {'list': 'bullet'}},
+        {'insert': 'Schritt 1'}, {'insert': '\n', 'attributes': {'list': 'ordered'}},
+        {'insert': 'Portal', 'attributes': {'link': 'https://example.org'}}, {'insert': '\n'}]}
+    md = quill_delta_to_markdown(json.dumps(delta))
+    assert '## Leistungskonzept' in md and '**ISO-konform**' in md and '- Punkt A' in md and '1. Schritt 1' in md
+    assert '[Portal](https://example.org)' in md and '"ops"' not in md
+    assert quill_delta_to_markdown('Normaler Text') == 'Normaler Text'
+
+    bundle = dict(title='Angebot Cloud', company='Acme IT GmbH', buyer='BMI', deadline='2027-01-15', draft=True,
+        sections=[dict(title='Leistungskonzept', text=json.dumps(delta))],
+        prices=dict(vat_percent='19', net='10000.00', vat='1900.00', gross='11900.00',
+            items=[dict(description='Architektur', quantity='10', unit='PT', unit_price='1000.00', net='10000.00')]),
+        attachments=['ISO_27001.pdf'], references=['Referenz Bund'], open_items=['Interne Warnung'], signature=True)
+    docx_txt = OxmlDoc.from_bytes(render_docx(bundle)).story.text
+    pdf_txt = read_doc(render_pdf(bundle), filename='out.pdf').text
+    for txt in (docx_txt, pdf_txt):
+        assert 'Auftraggeber' in txt and 'Preisübersicht' in txt and '10.000,00' in txt and 'Anlagenverzeichnis' in txt
+        assert 'ENTWURF' in txt and 'ISO-konform' in txt
+        for forbidden in ('"ops"', 'Open Items', 'References', 'Buyer:', 'fe4a8a577950', 'Interne Warnung'): assert forbidden not in txt
+
+
+def test_detect_xlsx_fields_non_yellow_price_sheet():
+    from docai.office import detect_form_fields, fill_form
+    rows = [['Pos', 'Rolle', 'Menge', 'Einheit', 'Tagessatz (EUR)', 'Gesamtpreis (EUR)'],
+        [1, 'Senior Entwickler', 20, 'PT', None, None], [2, 'Architekt', 10, 'PT', None, None]]
+    raw = render_xlsx({'Preisblatt': rows}, formulas={'Preisblatt': {'F2': '=C2*E2', 'F3': '=C3*E3'}}, recalculate=True)
+    plan = detect_form_fields('02_Preisblatt_IT.xlsx', raw)
+    cells = [f['target']['cell'] for f in plan['fields']]
+    assert cells == ['E2', 'E3']
+    filled, diffs = fill_form('02_Preisblatt_IT.xlsx', raw, plan, {plan['fields'][0]['id']: 1200})
+    assert len(diffs) == 1 and diffs[0]['new_value'] == '1200'
+
+
+def test_pdf_acroform_detect_and_fill():
+    from pypdf import PdfReader
+    from reportlab.pdfgen import canvas
+    from docai.office import detect_form_fields, fill_form
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf)
+    c.drawString(50, 750, 'Formblatt 124')
+    c.acroForm.textfield(name='company_name', tooltip='Firmenname', x=50, y=700, width=250, height=20)
+    c.save()
+    plan = detect_form_fields('formblatt124.pdf', buf.getvalue())
+    assert len(plan['fields']) == 1 and plan['fields'][0]['label'] == 'Firmenname'
+    filled, diffs = fill_form('formblatt124.pdf', buf.getvalue(), plan, {plan['fields'][0]['id']: 'Ingenieur GmbH'})
+    assert diffs[0]['new_value'] == 'Ingenieur GmbH'
+    assert PdfReader(io.BytesIO(filled)).get_fields()['company_name']['/V'] == 'Ingenieur GmbH'

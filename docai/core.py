@@ -28,11 +28,11 @@ INDEX_CATEGORIES = ('contract', 'terms', 'functional_specification', 'technical_
     'plan', 'schedule', 'pricing', 'form', 'correspondence', 'document_register', 'other', 'unknown')
 
 _PATH_RULES = (('document_register', r'(verzeichnis|register|index|anlagenliste|inhaltsverzeichnis|toc|manifest)'),
-    ('contract', r'(vertrag|bvb|zvb|avb|vob|fidic|contract|agreement)'), ('terms', r'(bedingung|agb|terms|conditions)'),
-    ('functional_specification', r'(flb|funktional|leistungsbeschreibung|baubeschreibung|employer.?s?.?req)'),
+    ('contract', r'(vertrag|bvb|zvb|avb|vob|fidic|evb.?it|hoai|avv|sla|contract|agreement)'), ('terms', r'(bedingung|agb|vgv|uvgo|gwb|terms|conditions)'),
+    ('functional_specification', r'(flb|funktional|leistungsbeschreibung|baubeschreibung|lastenheft|pflichtenheft|kriterienkatalog|bewertungsmatrix|employer.?s?.?req)'),
     ('technical_specification', r'(technik|tga|spezifikation|spec|din|vdi)'), ('plan', r'(plan|grundriss|schnitt|dwg|cad|bim|raumliste|blueprint|drawing)'),
-    ('schedule', r'(termin|zeitplan|bauzeit|schedule|meilenstein|timeline)'), ('pricing', r'(preis|lv|leistungsverzeichnis|boq|kalkulation|honorar|gaeb|pricing|invoice)'),
-    ('form', r'(formblatt|formular|erklaerung|erklärung|angebotsschreiben|vordruck|form)'),
+    ('schedule', r'(termin|zeitplan|bauzeit|schedule|meilenstein|timeline)'), ('pricing', r'(preis|preisblatt|lv|leistungsverzeichnis|boq|kalkulation|honorar|gaeb|pricing|invoice)'),
+    ('form', r'(formblatt|formular|erklaerung|erklärung|eigenerkl|eignung|eee|angebotsschreiben|vordruck|form)'),
     ('correspondence', r'(bieterfrage|frage|antwort|protokoll|schriftwechsel|rundschreiben|letter|memo)'))
 
 def check_mode(
