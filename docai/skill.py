@@ -6,12 +6,12 @@ No vector DBs or embeddings. Reading, tree, search, extraction, and review calls
 - import: `import docai` or `from docai import read_doc, build_tree, build_index, tree_search, ask, extract, verify_quote, diff_docs`
 - `llm` arg: any sync/async callable `(prompt, schema?, images?)` or `python-fastllm` model string; `llm=None` runs deterministic/BM25 paths
 
-### Modules (strict ascending DAG `00` -> `10`)
+### Modules (strict ascending DAG `00` -> `11`)
 
 Module|Role|Key APIs
 -|-|-
 `doc(docai.core)`|Zero-dep types|`Mode`, `Page`, `Doc`, `Unit`, `TreeNode`, `Source`, `Quote`, `stable_id`, `norm_ws`, `path_categories`
-`doc(docai.read)`|Read & rasterize|`read_doc`/`aread_doc`, `read_xlsx_doc` (`oxl`), `read_docx_doc` (`oxml`), `Doc.page_images`, `render_pages`, `prepare_image`, `inspect_archive`, `text_quality`
+`doc(docai.read)`|Read & rasterize|`read_doc`/`aread_doc`, `read_xlsx_doc` (`oxl`), `read_docx_doc` (`oxml`), `Doc.page_images`, `render_pages`, `render_page_image`, `render_page_image_cached`, `prepare_image`, `inspect_archive`, `text_quality`
 `doc(docai.llm)`|LLM bridge|`call_llm`/`acall_llm(prompt, llm=..., schema=..., images=...)`, `amap_llm`, `extract_json`, `coerce_schema`
 `doc(docai.tree)`|PageIndex trees|`build_tree`/`abuild_tree`, `Doc.tree`, `DocTree` (`.to_markdown()`, `.save()`, `.load()`), `verify_tree`, `split_large_nodes`, `optimize_tree`, `asummarize_tree`, `DocIndex`, `IndexStore`, `MemoryIndexStore`, `build_index`
 `doc(docai.search)`|Vectorless search|`bm25_search`, `tree_search`/`atree_search`, `ask`/`aask`, `Doc/DocTree/DocIndex.{search,ask}`, `SearchResult`, `Answer`
@@ -21,6 +21,7 @@ Module|Role|Key APIs
 `doc(docai.office)`|Office & forms|`sanitize_ooxml`, `render_docx` (`mdhtml2docx`/`oxml`), `render_xlsx` (`oxl`), `render_pdf` (`reportlab`), `detect_form_fields`, `fill_form`, `pack_zip`
 `doc(docai.review)`|Checklist/contract|`checklist_templates` (DE/EN BGB/VOB, FIDIC), `run_checklist`/`run_question`, `reconcile_register`, `resolve_precedence`, `export_review_xlsx`
 `doc(docai.cli)`|CLI & MCP|`docai {read,tree,search,ask,diff} PATH [--mode text|vision]`, `create_mcp`, `docai-mcp`
+`doc(docai.pg)`|PostgreSQL store|`PgSchema` (`two_table`, `single_table`), `PostgresIndexStore` (`.store()`, `.asummarize_document()`, `.search()`, `.outline()`, `.read()`, `.find_similar()`), `pg_index`, `fts_sql`, `german_fts_sql`
 
 ### Workflows
 

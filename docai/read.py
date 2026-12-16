@@ -14,12 +14,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/read.md"""
 __all__ = ['NamedFile', 'ImageQuality', 'DEFAULT_MISTRAL_OCR_BASE', 'DEFAULT_MISTRAL_OCR_MODEL', 'ArchiveLimits',
            'ArchiveInspection', 'inspect_archive', 'decode_text', 'strip_html', 'parse_email_bytes',
            'extract_msg_fallback', 'expand_container', 'text_quality', 'prepare_image', 'chunk_image', 'VisionConfig',
-           'cap_image_bytes', 'prepare_vision_images', 'render_pages', 'render_page_image', 'read_xlsx_doc',
-           'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc', 'mistral_ocr', 'make_mistral_ocr',
-           'normalize_ocr_language', 'aload_page_image', 'aread_doc', 'read_doc']
+           'cap_image_bytes', 'prepare_vision_images', 'render_pages', 'render_page_image', 'clear_page_image_cache',
+           'render_page_image_cached', 'read_xlsx_doc', 'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc',
+           'mistral_ocr', 'make_mistral_ocr', 'normalize_ocr_language', 'aload_page_image', 'aread_doc', 'read_doc']
 
 # %% #216ab18e
-import asyncio, base64, inspect, io, math, mimetypes, os, re, shutil, stat, subprocess, tempfile, zipfile
+import asyncio, base64, hashlib, inspect, io, math, mimetypes, os, re, shutil, stat, subprocess, tempfile, zipfile
+from collections import OrderedDict
 from . import __version__
 from dataclasses import asdict, dataclass, field, replace
 from email import policy as email_policy
@@ -401,6 +402,40 @@ def render_page_image(
         if raw is None: return None
         return raw, 'image/jpeg'
     return None
+
+# %% #4b2d77e7
+_PAGE_IMAGE_CACHE = OrderedDict()
+
+def clear_page_image_cache():
+    "Clear the process-local LRU cache used by `render_page_image_cached`."
+    _PAGE_IMAGE_CACHE.clear()
+
+def render_page_image_cached(
+    data:bytes, # Raw PDF or image bytes
+    mime_type:str, # MIME type (`application/pdf` or `image/*`)
+    page:int=1, # 1-based page number
+    *,
+    cache_key:str|None=None, # Optional stable document/revision key (defaults to SHA-256 of `data`)
+    dpi:int=150, # Rasterization DPI when `policy` is omitted
+    max_dim:int=1568, # Longest-edge pixel cap when `policy` is omitted
+    policy:VisionConfig|Mapping|None=None, # Optional `VisionConfig` overriding `dpi`/`max_dim`
+    max_entries:int=64, # Maximum cached `(key, page, policy)` entries retained in LRU order
+)->tuple[bytes,str]|None:
+    "Render one page via `render_page_image` with an in-memory LRU cache keyed by revision, page, and policy."
+    pol = VisionConfig.resolve(policy) if policy is not None else None
+    eff_dpi = pol.dpi if pol else dpi
+    eff_dim = max(pol.max_width or 0, pol.max_height or 0) or max_dim if pol else max_dim
+    pol_key = pol or (dpi, max_dim)
+    key = (cache_key or hashlib.sha256(data).hexdigest(), int(page), pol_key)
+    if key in _PAGE_IMAGE_CACHE:
+        _PAGE_IMAGE_CACHE.move_to_end(key)
+        return _PAGE_IMAGE_CACHE[key]
+    res = render_page_image(data, mime_type, page=page, dpi=eff_dpi, max_dim=eff_dim, policy=pol)
+    if max_entries > 0:
+        _PAGE_IMAGE_CACHE[key] = res
+        _PAGE_IMAGE_CACHE.move_to_end(key)
+        while len(_PAGE_IMAGE_CACHE) > max_entries: _PAGE_IMAGE_CACHE.popitem(last=False)
+    return res
 
 # %% #06ffe573
 def _sheet_markdown(sh, max_rows:int=200, max_cols:int=30)->str: return sh.to_markdown(max_rows=max_rows, max_cols=max_cols)
