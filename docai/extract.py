@@ -27,7 +27,7 @@ from .core import Doc, Mode, Page, Quote, Source, check_mode, norm_ws
 from .read import aread_doc
 from .llm import acall_llm, schema_description
 from .tree import DocTree, abuild_tree
-from .ground import FieldEvidence, FieldKind, aextract_grounded, check_field_kind, verify_field_evidence
+from .ground import FieldEvidence, FieldKind, aextract_grounded, check_field_kind, pdf_word_boxes, verify_field_evidence
 
 # %% #2e08fd5d
 @dataclass
@@ -53,7 +53,8 @@ def field_evidence_schema(
 )->dict[str,Any]:
     "Build a provenance-aware JSON schema wrapper for `extracted`, `classified`, or `generated` fields."
     kind = check_field_kind(field_kind)
-    bbox = dict(type='array', items=dict(type='number', minimum=0, maximum=1), minItems=4, maxItems=4)
+    bbox = dict(type='array', items=dict(type='number', minimum=0, maximum=1), minItems=4, maxItems=4,
+        description='Normalized [x0, y0, x1, y1] box in [0, 1] relative to full page width/height (top-left origin); omit if not localized')
     ref_obj = dict(type='object', properties=dict(page_number=dict(type='integer', minimum=1), bounding_box=bbox), additionalProperties=False)
     ev_item = dict(type='object', properties=dict(quote=dict(type='string'), page_number=dict(type='integer', minimum=1), bounding_box=bbox), required=['quote'])
     extras = dict(
@@ -111,7 +112,9 @@ async def aextract(
         imgs = [img_map[p.number] for p in pages if p.number in img_map]
     kinds = {k: check_field_kind(v) for k, v in (field_kinds or {}).items()}
     prompt = _extraction_prompt(pages, schema, known, instructions, kinds or None)
-    units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image, document_id=d.id, version_id=d.version_id) for p in pages]
+    word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
+    units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image,
+        words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
     if grounded:
         gr = await aextract_grounded(units, prompt, llm=llm, schema=schema, mode=mode, images=imgs)
         data, quotes, unverified = gr.data, gr.quotes, gr.unverified

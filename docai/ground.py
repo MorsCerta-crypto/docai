@@ -14,11 +14,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/ground.md"""
 __all__ = ['OCR_WORD_CONFIDENCE', 'FIELD_KINDS', 'FieldKind', 'find_fuzzy_span', 'verify_quote', 'locate_quote', 'field_matches',
            'GroundedResult', 'aextract_grounded', 'extract_grounded', 'reconcile_pages', 'VisualPage',
            'read_visual_page', 'read_visual_pages', 'visual_prompt', 'detail_regions', 'crop_image_region',
-           'VisionEvidence', 'normalize_bbox', 'verify_vision_evidence', 'crop_normalized_bbox', 'check_field_kind',
-           'FieldEvidence', 'verify_field_evidence', 'normalize_ocr_language']
+           'VisionEvidence', 'normalize_bbox', 'pdf_word_boxes', 'visual_page_words', 'locate_quote_bbox',
+           'verify_vision_evidence', 'crop_normalized_bbox', 'check_field_kind', 'FieldEvidence',
+           'verify_field_evidence', 'normalize_ocr_language']
 
 # %% #64468859
-import asyncio, base64, csv, difflib, io, json, math, os, re, subprocess
+import asyncio, base64, csv, difflib, io, json, math, os, re, shutil, subprocess
+import xml.etree.ElementTree as ET
 from statistics import median
 from PIL import Image, ImageOps
 from dataclasses import asdict, dataclass, field
@@ -353,7 +355,94 @@ def normalize_bbox(
     try: x0, y0, x1, y1 = (float(v) for v in vals)
     except (TypeError, ValueError): return None
     if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (x0, y0, x1, y1)) or x0 >= x1 or y0 >= y1: return None
+    if (x1 - x0) >= 0.99 and (y1 - y0) >= 0.99: return None
     return (round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6))
+
+# %% #66d0bd55
+def _clamp_bbox(x0:float, y0:float, x1:float, y1:float)->tuple|None:
+    return normalize_bbox((max(0.0, min(1.0, x0)), max(0.0, min(1.0, y0)), max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1))))
+
+def _xml_page_words(pg)->list:
+    try: pw, ph = float(pg.attrib['width']), float(pg.attrib['height'])
+    except (KeyError, ValueError): return []
+    if pw <= 0 or ph <= 0: return []
+    out = []
+    for wd in pg.iter():
+        if wd.tag.rsplit('}', 1)[-1] != 'word' or not (t := (wd.text or '').strip()): continue
+        try: bx = _clamp_bbox(float(wd.attrib['xMin']) / pw, float(wd.attrib['yMin']) / ph,
+            float(wd.attrib['xMax']) / pw, float(wd.attrib['yMax']) / ph)
+        except (KeyError, ValueError): bx = None
+        if bx is not None: out.append(dict(text=t, box=bx))
+    return out
+
+def pdf_word_boxes(
+    pdf_bytes:bytes, # Raw PDF file bytes
+    pages:list[int]|set[int]|None=None, # Optional 1-based page numbers to restrict extraction
+)->dict[int,list]:
+    "Extract normalized `[0, 1]` word bounding boxes per 1-based page from a native PDF via Poppler `pdftotext -bbox`."
+    raw = bytes(pdf_bytes or b'')
+    if not raw.startswith(b'%PDF-') or not shutil.which('pdftotext'): return {}
+    pset = {int(p) for p in pages if int(p) > 0} if pages is not None else None
+    if pset is not None and not pset: return {}
+    start = min(pset) if pset else 1
+    cmd = ['pdftotext', '-bbox', *(['-f', str(start), '-l', str(max(pset))] if pset else []), '-', '-']
+    try: root = ET.fromstring(subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True).stdout)
+    except Exception: return {}
+    xml_pages = (e for e in root.iter() if e.tag.rsplit('}', 1)[-1] == 'page')
+    return {pno: ws for pno, pg in enumerate(xml_pages, start) if (pset is None or pno in pset) and (ws := _xml_page_words(pg))}
+
+def visual_page_words(page:VisualPage)->list:
+    "Normalize pixel-level `VisualPage.words` into `[0, 1]` `{text, box}` dicts for `locate_quote_bbox`."
+    pw, ph = getattr(page, 'size', (0, 0)) or (0, 0)
+    if pw <= 0 or ph <= 0: return []
+    return [dict(text=t, box=bx) for w in getattr(page, 'words', ()) or ()
+        if (t := str(w.get('text') or '').strip()) and len(b := w.get('box') or ()) == 4
+        and (bx := _clamp_bbox(b[0] / pw, b[1] / ph, b[2] / pw, b[3] / ph)) is not None]
+
+# %% #1c94d98d
+def _word_span_box(spans, start:int, end:int):
+    hit = [bx for s, e, bx in spans if e > start and s < end]
+    return normalize_bbox((min(b[0] for b in hit), min(b[1] for b in hit), max(b[2] for b in hit), max(b[3] for b in hit))) if hit else None
+
+def _word_spans(words)->tuple:
+    spans, parts, pos = [], [], 0
+    for w in words or ():
+        t, bx = norm_ws(str(w.get('text') or '')), normalize_bbox(w.get('box'))
+        if not t or bx is None: continue
+        if parts: pos += 1
+        spans.append((pos, pos + len(t), bx))
+        parts.append(t)
+        pos += len(t)
+    return spans, ' '.join(parts)
+
+def _match_word_span(joined:str, jl:str, spans, needle:str, hint, min_ratio:float, allow_fuzzy:bool):
+    if not (n := norm_ws(str(needle or ''))): return None
+    nl, boxes, idx = n.casefold(), [], 0
+    while (i := jl.find(nl, idx)) != -1:
+        end = i + len(nl)
+        boundary = (i == 0 or not jl[i - 1].isalnum()) and (end == len(jl) or not jl[end].isalnum())
+        if (len(nl) >= 3 or boundary) and (bx := _word_span_box(spans, i, end)) is not None: boxes.append(bx)
+        idx = i + max(1, len(nl))
+    if boxes:
+        return min(boxes, key=lambda b: 0.0 if hint is None else ((b[0]+b[2]-hint[0]-hint[2])*0.5)**2 + ((b[1]+b[3]-hint[1]-hint[3])*0.5)**2)
+    if not allow_fuzzy or len(nl) < 4: return None
+    sp = find_fuzzy_span(joined, n, min_ratio=min_ratio)
+    return _word_span_box(spans, *sp) if sp else None
+
+def locate_quote_bbox(
+    words:list, # Normalized `{text, box}` word entries in `[0, 1]`
+    quote:str, # Verbatim quote to locate on the page
+    *,
+    fallback:str='', # Optional scalar field value used if `quote` does not match
+    hint_bbox:Any=None, # Optional coarse `[x0, y0, x1, y1]` hint to disambiguate repeated matches
+    min_ratio:float=0.65, # Minimum fuzzy match ratio passed to `find_fuzzy_span`
+)->tuple|None:
+    "Map `quote` (or `fallback`) onto the union bounding box of matching normalized page words."
+    spans, joined = _word_spans(words)
+    if not spans: return None
+    jl, hint = joined.casefold(), normalize_bbox(hint_bbox)
+    return _match_word_span(joined, jl, spans, quote, hint, min_ratio, True) or (
+        _match_word_span(joined, jl, spans, fallback, hint, min_ratio, len(norm_ws(fallback)) >= 4) if fallback else None)
 
 # %% #9f4ee337
 def _coerce_vision_evidence(evidence)->tuple[VisionEvidence,Any]:
@@ -374,33 +463,40 @@ def _has_visual_unit(unit)->bool:
 
 
 # %% #2f55346b
+def _ground_unit_bbox(unit, quote:str, norm_box, fallback:str, min_ratio:float):
+    words = _unit_field(unit, 'words', None)
+    if not words or not (quote or fallback): return norm_box
+    return locate_quote_bbox(words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box
+
 def verify_vision_evidence(
     evidence:dict|VisionEvidence, # Proposed citation with `page`, optional `revision_id`, `bbox`, and `quote`
     viewed_units:list, # Units or `Page` objects actually shown to the model
     *,
     revision_id:str='', # Expected immutable revision identifier
     min_ratio:float=0.65, # Minimum fuzzy match ratio when checking a quote against native page text
+    fallback:str='', # Optional scalar value used if `quote` cannot be matched to word boxes
 )->VisionEvidence:
-    "Verify a vision citation against viewed pages, revision, normalized bbox, and native text without local OCR."
+    "Verify a vision citation against viewed pages, revision, normalized bbox, native text, and optional page word boxes."
     ev, raw_bbox = _coerce_vision_evidence(evidence)
     norm_box = normalize_bbox(raw_bbox)
-    if raw_bbox is not None and norm_box is None:
+    if raw_bbox is not None and norm_box is None and not ev.quote:
         return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'invalid_bbox', 'vision', ev.document_id, ev.unit_id)
     unit = _find_viewed_unit(viewed_units, ev.page, ev.document_id)
     if unit is None:
-        return VisionEvidence(ev.page, ev.revision_id, norm_box, ev.quote, False, 'page_not_viewed', 'vision', ev.document_id, ev.unit_id)
-    unit_rev = str(_unit_field(unit, 'version_id', '') or _unit_field(unit, 'revision_id', ''))
-    expected_rev = revision_id or ev.revision_id
+        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'page_not_viewed', 'vision', ev.document_id, ev.unit_id)
+    unit_rev, expected_rev = str(_unit_field(unit, 'version_id', '') or _unit_field(unit, 'revision_id', '')), revision_id or ev.revision_id
     if expected_rev and unit_rev and expected_rev != unit_rev:
-        return VisionEvidence(ev.page, ev.revision_id, norm_box, ev.quote, False, 'revision_mismatch', 'vision', ev.document_id, ev.unit_id)
+        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'revision_mismatch', 'vision', ev.document_id, ev.unit_id)
     rev, doc_id = unit_rev or expected_rev, ev.document_id or str(_unit_field(unit, 'document_id', ''))
     uid, text = ev.unit_id or str(_unit_field(unit, 'id', '') or _unit_field(unit, 'unit_id', '')), str(_unit_field(unit, 'text', '') or '')
     if ev.quote and text.strip():
-        ok = verify_quote(text, ev.quote, min_ratio=min_ratio) is not None
-        return VisionEvidence(ev.page, rev, norm_box, ev.quote, ok, 'verified_native_text' if ok else 'quote_not_found', 'vision', doc_id, uid)
+        if verify_quote(text, ev.quote, min_ratio=min_ratio) is None:
+            return VisionEvidence(ev.page, rev, None, ev.quote, False, 'quote_not_found', 'vision', doc_id, uid)
+        return VisionEvidence(ev.page, rev, _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio), ev.quote, True, 'verified_native_text', 'vision', doc_id, uid)
     if not _has_visual_unit(unit) and not text.strip():
-        return VisionEvidence(ev.page, rev, norm_box, ev.quote, False, 'no_visual_evidence', 'vision', doc_id, uid)
-    return VisionEvidence(ev.page, rev, norm_box, ev.quote, True, 'verified_vision_bbox' if norm_box else 'verified_vision_page', 'vision', doc_id, uid)
+        return VisionEvidence(ev.page, rev, None, ev.quote, False, 'no_visual_evidence', 'vision', doc_id, uid)
+    final_box = _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio)
+    return VisionEvidence(ev.page, rev, final_box, ev.quote, True, 'verified_vision_bbox' if final_box else 'verified_vision_page', 'vision', doc_id, uid)
 
 # %% #6e6fe910
 def crop_normalized_bbox(
@@ -467,28 +563,33 @@ def _parse_ev(item, kind, rationale, citations, revision_id, mode):
         str(d.get('document_id') or ''), str(d.get('revision_id') or d.get('version_id') or revision_id), mode)
     return ev, raw_box
 
-def _apply_text_match(ev, source, min_ratio):
+def _apply_text_match(ev, source, min_ratio, fallback=''):
     m = verify_quote(source, ev.quote, min_ratio=min_ratio) if isinstance(source, str) else locate_quote(source, ev.quote, min_ratio=min_ratio)
     if m is None: return
     ev.verified, ev.locator, ev.unit_id = True, m.locator or ev.locator, m.unit_id or ev.unit_id
-    if ev.page is not None or isinstance(source, str): return
+    if isinstance(source, str): return
     u = next((x for x in source if str(_unit_field(x, 'id') or _unit_field(x, 'unit_id')) == m.unit_id), None)
-    p_u = _unit_field(u, 'page', _unit_field(u, 'number', None)) if u is not None else None
-    if isinstance(p_u, int) and p_u > 0: ev.page = p_u
+    if u is None: return
+    if ev.page is None:
+        p_u = _unit_field(u, 'page', _unit_field(u, 'number', None))
+        if isinstance(p_u, int) and p_u > 0: ev.page = p_u
+    if words := _unit_field(u, 'words', None):
+        if (grounded := locate_quote_bbox(words, ev.quote, fallback=fallback, hint_bbox=ev.bounding_box, min_ratio=min_ratio)) is not None:
+            ev.bounding_box = grounded
 
-def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_ratio, rationale='', citations=()):
+def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_ratio, rationale='', citations=(), fallback=''):
     ev, raw_box = _parse_ev(item, kind, rationale, citations, revision_id, 'vision' if viewed_units else 'text')
     box = normalize_bbox(raw_box)
-    if raw_box is not None and box is None: return ev
+    if raw_box is not None and box is None and not ev.quote: return ev
     ev.bounding_box = box
     if viewed_units and ev.page is not None:
         ve = verify_vision_evidence(dict(page=ev.page, bbox=box, quote=ev.quote, document_id=ev.document_id, revision_id=ev.revision_id),
-            viewed_units, revision_id=revision_id, min_ratio=min_ratio)
+            viewed_units, revision_id=revision_id, min_ratio=min_ratio, fallback=fallback)
         ev.page, ev.verified, ev.bounding_box = ve.page or ev.page, ve.verified, ve.bbox
         ev.locator, ev.unit_id = ev.locator or f'Page {ev.page}', ve.unit_id or ev.unit_id
         ev.document_id, ev.revision_id = ve.document_id or ev.document_id, ve.revision_id or ev.revision_id
         return ev
-    if ev.quote and source: _apply_text_match(ev, source, min_ratio)
+    if ev.quote and source: _apply_text_match(ev, source, min_ratio, fallback=fallback)
     if not ev.locator and ev.page: ev.locator = f'Page {ev.page}'
     return ev
 
@@ -515,7 +616,9 @@ def verify_field_evidence(
     kind = check_field_kind(field_kind or d.get('field_kind') or 'extracted')
     rationale = str(d.get('rationale') or d.get('reasoning') or '').strip()
     cites = [str(c).strip() for c in (d.get('citations') or ()) if str(c).strip()]
-    verified = [_verify_one_evidence(it, kind, source, viewed_units, revision_id, min_ratio, rationale=rationale, citations=cites)
+    val = d.get('value')
+    fb = str(val).strip() if isinstance(val, (str, int, float)) and not isinstance(val, bool) else ''
+    verified = [_verify_one_evidence(it, kind, source, viewed_units, revision_id, min_ratio, rationale=rationale, citations=cites, fallback=fb)
         for it in _evidence_items(raw, d) if isinstance(it, (dict, FieldEvidence, str))]
     mode = 'vision' if viewed_units else 'text'
     if kind == 'generated':
