@@ -33,6 +33,7 @@ from .read import normalize_ocr_language
 
 _all_ = ['normalize_ocr_language']
 
+from fastcore.basics import patch
 
 # %% #2f6c0fcd
 def find_fuzzy_span(
@@ -358,7 +359,7 @@ def normalize_bbox(
     if (x1 - x0) >= 0.99 and (y1 - y0) >= 0.99: return None
     return (round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6))
 
-# %% #66d0bd55
+# %% #cb1d1716
 def _clamp_bbox(x0:float, y0:float, x1:float, y1:float)->tuple|None:
     return normalize_bbox((max(0.0, min(1.0, x0)), max(0.0, min(1.0, y0)), max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1))))
 
@@ -375,6 +376,7 @@ def _xml_page_words(pg)->list:
         if bx is not None: out.append(dict(text=t, box=bx))
     return out
 
+# %% #84c6448e
 def pdf_word_boxes(
     pdf_bytes:bytes, # Raw PDF file bytes
     pages:list[int]|set[int]|None=None, # Optional 1-based page numbers to restrict extraction
@@ -391,6 +393,7 @@ def pdf_word_boxes(
     xml_pages = (e for e in root.iter() if e.tag.rsplit('}', 1)[-1] == 'page')
     return {pno: ws for pno, pg in enumerate(xml_pages, start) if (pset is None or pno in pset) and (ws := _xml_page_words(pg))}
 
+# %% #8cb8dbb0
 def visual_page_words(page:VisualPage)->list:
     "Normalize pixel-level `VisualPage.words` into `[0, 1]` `{text, box}` dicts for `locate_quote_bbox`."
     pw, ph = getattr(page, 'size', (0, 0)) or (0, 0)
@@ -399,7 +402,7 @@ def visual_page_words(page:VisualPage)->list:
         if (t := str(w.get('text') or '').strip()) and len(b := w.get('box') or ()) == 4
         and (bx := _clamp_bbox(b[0] / pw, b[1] / ph, b[2] / pw, b[3] / ph)) is not None]
 
-# %% #1c94d98d
+# %% #ff07fb4c
 def _word_span_box(spans, start:int, end:int):
     hit = [bx for s, e, bx in spans if e > start and s < end]
     return normalize_bbox((min(b[0] for b in hit), min(b[1] for b in hit), max(b[2] for b in hit), max(b[3] for b in hit))) if hit else None
@@ -415,6 +418,7 @@ def _word_spans(words)->tuple:
         pos += len(t)
     return spans, ' '.join(parts)
 
+# %% #019e04a1
 def _match_word_span(joined:str, jl:str, spans, needle:str, hint, min_ratio:float, allow_fuzzy:bool):
     if not (n := norm_ws(str(needle or ''))): return None
     nl, boxes, idx = n.casefold(), [], 0
@@ -429,6 +433,7 @@ def _match_word_span(joined:str, jl:str, spans, needle:str, hint, min_ratio:floa
     sp = find_fuzzy_span(joined, n, min_ratio=min_ratio)
     return _word_span_box(spans, *sp) if sp else None
 
+# %% #ea9d0d43
 def locate_quote_bbox(
     words:list, # Normalized `{text, box}` word entries in `[0, 1]`
     quote:str, # Verbatim quote to locate on the page
@@ -462,12 +467,13 @@ def _has_visual_unit(unit)->bool:
     return bool(_unit_field(unit, 'image', None)) or str(_unit_field(unit, 'read_status', '') or meta.get('render_mode', '')) in ('vision_only', 'vision')
 
 
-# %% #2f55346b
+# %% #783fd99d
 def _ground_unit_bbox(unit, quote:str, norm_box, fallback:str, min_ratio:float):
     words = _unit_field(unit, 'words', None)
     if not words or not (quote or fallback): return norm_box
     return locate_quote_bbox(words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box
 
+# %% #4192ac88
 def verify_vision_evidence(
     evidence:dict|VisionEvidence, # Proposed citation with `page`, optional `revision_id`, `bbox`, and `quote`
     viewed_units:list, # Units or `Page` objects actually shown to the model
@@ -512,7 +518,7 @@ def crop_normalized_bbox(
         x1, y1 = max(x0 + 1, int(norm[2] * orig.width)), max(y0 + 1, int(norm[3] * orig.height))
     return crop_image_region(image, (x0, y0, x1, y1), kind=kind)
 
-# %% #40dcc77d
+# %% #0bb9338d
 FIELD_KINDS = ('extracted', 'classified', 'generated')
 FieldKind = Literal['extracted', 'classified', 'generated']
 
@@ -521,6 +527,7 @@ def check_field_kind(kind:FieldKind='extracted')->FieldKind:
     if kind not in FIELD_KINDS: raise ValueError(f"field_kind must be one of {FIELD_KINDS}, got {kind!r}")
     return kind
 
+# %% #e8fa1a16
 @dataclass
 class FieldEvidence:
     "Canonical source-grounded evidence for an extracted, classified, or generated field."
@@ -541,12 +548,14 @@ class FieldEvidence:
         check_field_kind(self.field_kind)
         if self.bounding_box is not None: self.bounding_box = normalize_bbox(self.bounding_box)
 
-    def to_dict(self)->dict[str,Any]:
-        d = asdict(self)
-        if d['bounding_box'] is not None: d['bounding_box'] = list(d['bounding_box'])
-        return d
+# %% #2e3aaa1f
+@patch
+def to_dict(self:FieldEvidence)->dict[str,Any]:
+    d = asdict(self)
+    if d['bounding_box'] is not None: d['bounding_box'] = list(d['bounding_box'])
+    return d
 
-# %% #3224b4f3
+# %% #aa5891c1
 def _evidence_items(raw, d):
     for key in ('evidence', 'quotes'):
         if isinstance(d.get(key), list): return d[key]
@@ -563,6 +572,7 @@ def _parse_ev(item, kind, rationale, citations, revision_id, mode):
         str(d.get('document_id') or ''), str(d.get('revision_id') or d.get('version_id') or revision_id), mode)
     return ev, raw_box
 
+# %% #73a8d906
 def _apply_text_match(ev, source, min_ratio, fallback=''):
     m = verify_quote(source, ev.quote, min_ratio=min_ratio) if isinstance(source, str) else locate_quote(source, ev.quote, min_ratio=min_ratio)
     if m is None: return
@@ -577,6 +587,7 @@ def _apply_text_match(ev, source, min_ratio, fallback=''):
         if (grounded := locate_quote_bbox(words, ev.quote, fallback=fallback, hint_bbox=ev.bounding_box, min_ratio=min_ratio)) is not None:
             ev.bounding_box = grounded
 
+# %% #adf566f1
 def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_ratio, rationale='', citations=(), fallback=''):
     ev, raw_box = _parse_ev(item, kind, rationale, citations, revision_id, 'vision' if viewed_units else 'text')
     box = normalize_bbox(raw_box)
@@ -593,7 +604,7 @@ def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_rati
     if not ev.locator and ev.page: ev.locator = f'Page {ev.page}'
     return ev
 
-# %% #1a2822dc
+# %% #62cc3765
 def _citation_ok(cite:str, source, viewed_units, available_fields, min_ratio:float)->bool:
     if available_fields and cite in available_fields: return True
     units = list(viewed_units or ()) + ([] if isinstance(source, str) else list(source or ()))
@@ -601,6 +612,7 @@ def _citation_ok(cite:str, source, viewed_units, available_fields, min_ratio:flo
     if not source: return False
     return (verify_quote(source, cite, min_ratio=min_ratio) if isinstance(source, str) else locate_quote(source, cite, min_ratio=min_ratio)) is not None
 
+# %% #b954448a
 def verify_field_evidence(
     raw:dict|list|FieldEvidence, # Raw field payload, evidence list, or `FieldEvidence`
     source:str|list='', # Original text string or list of `Unit`/dict items

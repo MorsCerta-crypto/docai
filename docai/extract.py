@@ -172,12 +172,13 @@ class Classification:
     mode:Mode='text'
     evidence:list[FieldEvidence]=field(default_factory=list)
 
-# %% #4b7c1038
+# %% #6d1e1d9e
 def _classify_prompt(labels, body, subset=False):
     sub = ' If none of these labels fit, set "label" to null.' if subset else ''
     hdr = f'Classify this document into {"at most one" if subset else "exactly one"} of {list(labels)}.{sub}\nReply ONLY with JSON: {{"label": "...", "confidence": 0.9, "reasoning": "...", "evidence": [{{"quote": "...", "page": 1}}]}}'
     return f'{hdr}\n\nContent:\n{body}' if body else hdr
 
+# %% #87898b72
 async def aclassify(
     doc:Doc|str|Path|bytes, # Document to classify
     labels:list[str], # Allowed target labels
