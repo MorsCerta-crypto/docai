@@ -282,6 +282,22 @@ def _pdf_paragraph(line, styles, first):
     line = re.sub(r'^>\s*', '', line)
     return Paragraph(_pdf_inline(re.sub(r'^\s*[-*]\s+', '• ', line)), styles['Normal'])
 
+# %% #30c508bc
+_PDF_IMG_RE = re.compile(r'^!\[([^\]]*)\]\((<[^>]+>|[^)]+)\)\s*$')
+
+def _pdf_image(line, styles, width, max_h=340):
+    from reportlab.lib.utils import ImageReader
+    from reportlab.platypus import Image, KeepTogether, Paragraph, Spacer
+    if not (m := _PDF_IMG_RE.match(line.strip())): return None
+    p = Path(m.group(2).strip().strip('<>')).expanduser()
+    if not p.is_file(): return None
+    try: iw, ih = ImageReader(str(p)).getSize()
+    except Exception: return None
+    scale = min(1.0, width / iw, max_h / ih) if iw and ih else 1.0
+    items = [Image(str(p), width=iw * scale, height=ih * scale, hAlign='LEFT'), Spacer(1, 4)]
+    if alt := m.group(1).strip(): items.append(Paragraph(f'<i>{_pdf_inline(alt)}</i>', styles['Normal']))
+    return KeepTogether(items)
+
 # %% #43f093b7
 def _check_docx(content):
     issues = inspect_archive(content,check_ooxml_embedded=True).issues
@@ -347,7 +363,7 @@ def render_pdf(
             continue
         if line.strip() == '<!-- pagebreak -->':
             if story and not isinstance(story[-1], PageBreak): story.append(PageBreak())
-        elif line.strip(): story.append(_pdf_paragraph(line, styles, not story))
+        elif line.strip(): story.append(_pdf_image(line, styles, A4[0] - 112) or _pdf_paragraph(line, styles, not story))
         i += 1
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=56, rightMargin=56, topMargin=50, bottomMargin=50, title=str(doc_title)).build(story)
