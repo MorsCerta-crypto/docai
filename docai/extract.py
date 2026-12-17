@@ -16,7 +16,7 @@ __all__ = ['PageGrouping', 'PageClassification', 'ExtractionResult', 'field_evid
            'PageSection', 'group_page_sections', 'aclassify_pages', 'classify_pages']
 
 # %% #b8c9a477
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 from fastcore.aio import run_sync
@@ -78,15 +78,74 @@ async def _select_pages(doc:Doc, schema:Any, *, llm:str|Callable, mode:Mode, tre
     selected = [pmap[n] for n in nums if n in pmap]
     return selected or list(doc.pages[:max_pages])
 
+# %% #12512898
+def _split_text(text:str, max_chars:int, overlap:int)->list[str]:
+    if max_chars <= 0 or len(text) <= max_chars: return [text]
+    ov, out, i, n = max(0, min(overlap, max_chars // 4)), [], 0, len(text)
+    while i < n:
+        end = min(n, i + max_chars)
+        if end < n:
+            floor = i + max_chars - max(1, max_chars // 5)
+            end = next((pos for sep in ('\n\n', '\n', ' ') if (pos := text.rfind(sep, floor, end)) > i), end)
+        out.append(text[i:end])
+        if end >= n: break
+        i = max(i + 1, end - ov)
+    return out
+
+# %% #0d0e4f8b
+def _chunk_pages(pages:list[Page], max_chars:int, overlap:int)->list:
+    if not pages or max_chars <= 0: return [list(pages)]
+    slices = [s for p in pages for parts in [_split_text(p.text, max_chars, overlap)]
+        for s in ([p] if len(parts) == 1 else [replace(p, text=t, locator=f'{p.locator} (part {j}/{len(parts)})') for j, t in enumerate(parts, 1)])]
+    batches, cur, cur_len = [], [], 0
+    for s in slices:
+        if cur and cur_len + len(s.text) > max_chars: batches, cur, cur_len = batches + [cur], [], 0
+        cur.append(s)
+        cur_len += len(s.text)
+    return batches + ([cur] if cur else [])
+
 # %% #0250d0f3
 def _extraction_prompt(pages, schema, known, instructions, field_kinds=None):
-    ctx = '\n\n'.join(f'--- {p.locator} ---\n{p.text[:3500]}' for p in pages if p.text.strip())
+    ctx = '\n\n'.join(f'--- {p.locator} ---\n{p.text}' for p in pages if p.text.strip())
     known_txt = f'\nKnown values (keep unless contradicted by evidence): {known}' if known else ''
     extra = f'\nInstructions: {instructions}' if instructions else ''
     fk_txt = f'\nField provenance kinds (extracted=verbatim quote, classified=rationale+evidence, generated=citations): {field_kinds}' if field_kinds else ''
     prompt = f'Extract fields matching the schema strictly from the document.{extra}{known_txt}{fk_txt}\n\nSchema:\n{schema_description(schema)}'
     if ctx: prompt += f'\n\nDocument content:\n{ctx}'
     return prompt
+
+# %% #75deab32
+def _is_filled(v:Any)->bool:
+    if isinstance(v, dict) and 'value' in v: v = v['value']
+    return v is not None and v not in ([], {}) and (not isinstance(v, str) or bool(v.strip()))
+
+def _merge_extracted(prev:Any, cur:Any)->Any:
+    if prev is None: return cur
+    if isinstance(prev, dict) and isinstance(cur, dict):
+        return {**prev, **{k: _merge_extracted(prev[k], v) if isinstance(prev.get(k), dict) and isinstance(v, dict) else v
+            for k, v in cur.items() if _is_filled(v) or k not in prev}}
+    if is_dataclass(prev) and is_dataclass(cur) and type(prev) is type(cur):
+        keep = {f.name: getattr(prev, f.name) for f in fields(cur) if not _is_filled(getattr(cur, f.name)) and _is_filled(getattr(prev, f.name))}
+        return replace(cur, **keep) if keep else cur
+    return cur
+
+# %% #26f0796c
+async def _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds):
+    data, cur_known, seen_q, unv_all = None, known, {}, []
+    for batch in batches:
+        imgs = [img_map[n] for n in dict.fromkeys(p.number for p in batch) if n in img_map] or None if mode == 'vision' else None
+        prompt = _extraction_prompt(batch, schema, cur_known, instructions, kinds or None)
+        if grounded:
+            gr = await aextract_grounded(units, prompt, llm=llm, schema=schema, mode=mode, images=imgs)
+            b_data, b_quotes, b_unv = gr.data, gr.quotes, gr.unverified
+        else: b_data, b_quotes, b_unv = await acall_llm(prompt, llm=llm, schema=schema, images=imgs), [], []
+        data = _merge_extracted(data, b_data)
+        for q in b_quotes: seen_q.setdefault((q.locator, q.start, q.end, q.quote), q)
+        unv_all.extend(u for u in b_unv if u not in unv_all)
+        if len(batches) > 1:
+            cur_known = data if isinstance(data, dict) else asdict(data) if is_dataclass(data) else (data.model_dump() if hasattr(data, 'model_dump') else cur_known)
+    quotes = list(seen_q.values())
+    return data, quotes, [u for u in unv_all if u not in {q.quote for q in quotes}]
 
 # %% #31c9bfad
 async def aextract(
@@ -99,6 +158,8 @@ async def aextract(
     grounded:bool=True, # Verify any returned `quote`/`source_quote` fields against source text
     tree:DocTree|None=None, # Optional pre-built PageIndex tree for large documents
     max_pages:int=6, # Max pages passed to the extraction prompt
+    max_chars:int=24000, # Max page text characters per extraction call before overlapping chunking
+    overlap:int=400, # Character overlap between adjacent chunks of a long page
     instructions:str='', # Optional domain instructions
     field_kinds:dict[str,FieldKind]|None=None, # Optional `{field_name: field_kind}` provenance verification map
 )->ExtractionResult:
@@ -106,21 +167,13 @@ async def aextract(
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     pages = await _select_pages(d, schema, llm=llm, mode=mode, tree=tree, max_pages=max_pages)
-    imgs = None
-    if mode == 'vision':
-        img_map = d.page_images([p.number for p in pages])
-        imgs = [img_map[p.number] for p in pages if p.number in img_map]
+    img_map = d.page_images([p.number for p in pages]) if mode == 'vision' else {}
     kinds = {k: check_field_kind(v) for k, v in (field_kinds or {}).items()}
-    prompt = _extraction_prompt(pages, schema, known, instructions, kinds or None)
     word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
     units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image,
         words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
-    if grounded:
-        gr = await aextract_grounded(units, prompt, llm=llm, schema=schema, mode=mode, images=imgs)
-        data, quotes, unverified = gr.data, gr.quotes, gr.unverified
-    else:
-        data = await acall_llm(prompt, llm=llm, schema=schema, images=imgs)
-        quotes, unverified = [], []
+    batches = _chunk_pages(pages, max_chars, overlap)
+    data, quotes, unverified = await _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds)
     sources = [Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
         snippet=norm_ws(p.text)[:200]) for p in pages]
     ev = ({k: verify_field_evidence(data[k], units, field_kind=fk, viewed_units=units if mode == 'vision' else None,
