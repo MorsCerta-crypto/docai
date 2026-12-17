@@ -42,13 +42,15 @@ async def test_store_two_table_atomic_tx_metadata_and_conn_override(monkeypatch)
     unit_inserts = [e for e in log if e[1].startswith('INSERT INTO document_units')]
     node_inserts = [e for e in log if e[1].startswith('INSERT INTO document_index_nodes')]
     assert len(unit_inserts) == 2 and len(node_inserts) == 3
-    assert '::jsonb' in unit_inserts[0][1] and json.loads(unit_inserts[0][2][-1])['batch'] == 'b1'
+    assert '::text::jsonb' in unit_inserts[0][1] and '::text::jsonb' in node_inserts[0][1]
+    assert json.loads(unit_inserts[0][2][-1])['batch'] == 'b1'
     assert json.loads(unit_inserts[0][2][-1])['src'] == 'native'
     # Explicit conn bypasses self.db.transaction() and works with SQLAlchemy AsyncSession
     monkeypatch.setitem(__import__('sys').modules, 'sqlalchemy', SimpleNamespace(text=lambda s: s))
     sa_log = []
     await store.store(doc, conn=_FakeSession(sa_log))
-    assert db.tx_count == 1 and any('CAST(:p' in sql and 'AS uuid)' in sql and 'AS jsonb)' in sql for sql, _ in sa_log)
+    assert db.tx_count == 1 and any('CAST(:p' in sql and 'AS uuid)' in sql and 'AS text) AS jsonb)' in sql for sql, _ in sa_log)
+    assert all('::jsonb' not in sql for sql, _ in sa_log)
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
-import os, asyncpg
-from docai.core import Source
+import json, os, asyncpg
+from docai.core import Doc, Page, Source
 from docai.pg import PgSchema, PostgresIndexStore
 from docai.search import asearch_units, atree_search
 from pathlib import Path
@@ -71,4 +71,34 @@ INSERT INTO document_index_nodes (id, document_id, org_id, unit_ids) VALUES
         await db.execute("UPDATE documents SET org_id='org-b' WHERE id='d1'")
         assert (await idx.resolve_source(old_source, include_image=True))['status'] == 'unresolved'
         assert (await cached_index.resolve_source(cached_source, include_image=True))['status'] == 'unresolved'
+    finally: await db.close()
+
+
+async def test_postgres_store_with_jsonb_codec():
+    db = await asyncpg.connect(os.environ['TEST_DATABASE_URL'])
+    try:
+        await db.set_type_codec('jsonb', encoder=json.dumps, decoder=json.loads, schema='pg_catalog')
+        await db.execute(r"""CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE TEMP TABLE documents (id text PRIMARY KEY, filename text DEFAULT 'v.pdf', org_id text, category text DEFAULT '', sha256 text DEFAULT '');
+CREATE TEMP TABLE document_units (
+    id text PRIMARY KEY, document_id text, org_id text, ordinal integer, page integer, version_id text, text text,
+    locator text DEFAULT '', heading text DEFAULT '', summary text DEFAULT '', category text DEFAULT '',
+    metadata jsonb DEFAULT '{}', tsv tsvector GENERATED ALWAYS AS (to_tsvector('german', text)) STORED
+);
+CREATE TEMP TABLE document_index_nodes (
+    id text PRIMARY KEY, document_id text, org_id text, parent_id text, title text DEFAULT '', summary text DEFAULT '',
+    ordinal integer DEFAULT 0, level integer DEFAULT 0, unit_ids jsonb DEFAULT '[]', key_items jsonb DEFAULT '[]',
+    page_start integer DEFAULT 1, page_end integer DEFAULT 1, tsv tsvector DEFAULT ''::tsvector
+);
+INSERT INTO documents (id, org_id) VALUES ('d1', 'org-a');""")
+        schema = PgSchema.two_table(tenant_col='org_id', unit_version_col='version_id', unit_metadata_col='metadata')
+        store = PostgresIndexStore(db, schema=schema, scope_where='d.org_id=$1', scope_params=['org-a'])
+        doc = Doc(id='d1', filename='vertrag.pdf', version_id='rev-1',
+            pages=[Page(1, '# 1. Scope\nService scope.', metadata=dict(src='native'))])
+        await store.store(doc, metadata=dict(batch='b1'))
+        nt = await db.fetchrow("SELECT jsonb_typeof(unit_ids) AS u, jsonb_typeof(key_items) AS k FROM document_index_nodes WHERE document_id='d1' LIMIT 1")
+        mt = await db.fetchval("SELECT jsonb_typeof(metadata) FROM document_units WHERE document_id='d1' LIMIT 1")
+        assert nt['u'] == 'array' and nt['k'] == 'array' and mt == 'object'
+        res = await store.search('Service', limit=5)
+        assert res['hits'] and res['hits'][0]['document_id'] == 'd1'
     finally: await db.close()

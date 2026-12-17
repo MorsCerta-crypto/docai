@@ -32,7 +32,7 @@ _Where = list[str]
 
 # %% #d4fb279b
 _TERM_RE = re.compile(r'[a-zA-Z0-9äöüÄÖÜß]+')
-_CAST_PARAM_RE = re.compile(r'\$(\d+)::([a-zA-Z0-9_\[\]]+)')
+_CAST_PARAM_RE = re.compile(r'\$(\d+)((?:::[a-zA-Z0-9_\[\]]+)+)')
 _PLAIN_PARAM_RE = re.compile(r'\$(\d+)\b')
 
 def or_tsquery_str(query:str)->str:
@@ -74,9 +74,14 @@ def german_fts_sql(query:str, params:list, **kwargs)->tuple[str,str]:
     return fts_sql(query, params, lang='german', **kwargs)
 
 # %% #145b431c
+def _cast_param(m):
+    out = f':p{m.group(1)}'
+    for typ in m.group(2).split('::')[1:]: out = f'CAST({out} AS {typ})'
+    return out
+
 def adapt_pg_sql(sql:str, params:list)->tuple[str,_Record]:
     "Convert `$1` / `$1::type` PostgreSQL placeholders to named `:p1` / `CAST(:p1 AS type)` bindings."
-    out = _CAST_PARAM_RE.sub(r'CAST(:p\1 AS \2)', sql)
+    out = _CAST_PARAM_RE.sub(_cast_param, sql)
     out = _PLAIN_PARAM_RE.sub(r':p\1', out)
     return out, {f'p{i}': v for i, v in enumerate(params, 1)}
 
@@ -632,9 +637,9 @@ def _node_row(s:PgSchema, n:TreeNode, did:Any, tenant:Any, meta:_Record|None)->_
 async def _replace_doc_rows(self:PostgresIndexStore, c:Any, did:Any, u_rows:list[_Record], n_rows:list[_Record]):
     s = self.schema
     d_params, d_where = self._doc_scope(did)
-    casts = dict(key_items='::jsonb', unit_ids='::jsonb')
+    casts = dict(key_items='::text::jsonb', unit_ids='::text::jsonb')
     if s.tenant_col and s.tenant_cast: casts[s.tenant_col] = s.tenant_cast
-    if s.unit_metadata_col: casts[s.unit_metadata_col] = '::jsonb'
+    if s.unit_metadata_col: casts[s.unit_metadata_col] = '::text::jsonb'
     await pg_exec(c, f'DELETE FROM {s.nodes_table} WHERE {d_where}', d_params)
     if s.units_table != s.nodes_table: await pg_exec(c, f'DELETE FROM {s.units_table} WHERE {d_where}', d_params)
     order = ((s.nodes_table, n_rows), (s.units_table, u_rows)) if s.units_table == s.nodes_table else ((s.units_table, u_rows), (s.nodes_table, n_rows))
