@@ -76,4 +76,4 @@ tst_flags = "notest ocr"
 
 [[tool.uv.index]]
 name = "ease"
-url = "https://europe-west3-python.pkg.dev/ease-artifacts/ease-python/simple/"
+url = "https://pypi.ease-ai.de/simple/"
