@@ -23,9 +23,6 @@ jobs:
           python-version: '3.13'
           enable-cache: false
       - run: uv build --python 3.13 --no-sources
-        env:
-          UV_INDEX_EASE_USERNAME: ease
-          UV_INDEX_EASE_PASSWORD: ${{ secrets.EASE_PYPI_PASSWORD }}
       - name: Create GitHub Release
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
