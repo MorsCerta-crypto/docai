@@ -144,19 +144,19 @@ async def amap_llm(
     return L(await asyncio.gather(*(_one(x) for x in items)))
 
 # %% #2f40b9b4
-_PROVIDER_VISION_QUALITIES = dict(mistral=frozenset({'auto', 'low', 'high'}), vertex_ai=frozenset({'auto', 'low', 'medium', 'high'}),
-    openai=frozenset({'auto', 'low', 'high', 'original'}), anthropic=frozenset({'auto', 'low', 'high'}), ollama=frozenset({'auto'}))
+_DEFAULT_VISION_QUALITIES = frozenset({'auto', 'low', 'medium', 'high'})
+_PROVIDER_VISION_QUALITIES = dict(mistral=frozenset({'auto', 'low', 'high'}), vertex_ai=_DEFAULT_VISION_QUALITIES)
 
 def vision_messages_body(
     user_prompt:str|list, # Prompt string or OpenAI-style content parts list
     policy:VisionConfig, # Validated `VisionConfig` carrying `image_quality`
     *,
-    provider:str, # Target provider name (`mistral`, `vertex_ai`, `openai`, `anthropic`, `ollama`)
+    provider:str, # Target provider name (`mistral`, `vertex_ai`)
     system:str='', # Optional system prompt
 )->dict[str,Any]:
     "Validate provider `image_quality` support and return an OpenAI-compatible multimodal messages payload."
     prov = (provider or '').lower()
-    allowed = _PROVIDER_VISION_QUALITIES.get(prov, _PROVIDER_VISION_QUALITIES['openai'])
+    allowed = _PROVIDER_VISION_QUALITIES.get(prov, _DEFAULT_VISION_QUALITIES)
     if policy.image_quality not in allowed:
         raise ValueError(f"Provider '{provider}' does not support image_quality='{policy.image_quality}'")
     parts = []
