@@ -122,3 +122,57 @@ def test_render_page_image_cached_hits_policy_keys_sha256_and_lru(monkeypatch):
     render_page_image_cached(b'bbbb', 'application/pdf', page=1, max_entries=2)
     assert len(calls) == 4
     clear_page_image_cache()
+
+
+@pytest.mark.asyncio
+async def test_search_uses_single_node_hits_cte_and_indexable_trgm_predicates():
+    log = []
+    async def db(sql, params):
+        log.append((sql, list(params)))
+        return []
+    single = PostgresIndexStore(db, schema=PgSchema.single_table(tenant_col='group_id'), scope_params=[7])
+    await single.search('Kündigungsfrist', limit=10)
+    sql, params = log[-1]
+    assert 'WITH node_hits AS (' in sql and ', matched AS (' in sql
+    assert 'EXISTS (SELECT 1 FROM' not in sql
+    assert "COALESCE(u.summary, '') ILIKE" not in sql and "COALESCE(n.summary, '') ILIKE" not in sql
+    assert 'u.summary ILIKE' in sql and 'n.summary ILIKE' in sql
+    assert '$2 <% u.title' in sql and '$2 <% n.title' in sql and "n.node_type='node'" in sql
+    assert params[0] == 7 and params[1] == 'Kündigungsfrist'
+
+    two = PostgresIndexStore(db, schema=PgSchema.two_table(tenant_col='org_id'), scope_params=['org-1'])
+    await two.search('Haftung', categories=['legal'], document_id='d1')
+    sql2, _ = log[-1]
+    cte_part, outer_part = sql2.split(', matched AS (', 1)
+    assert 'u.category' not in cte_part and 'n.category' not in cte_part and 'u.category = ANY(' in outer_part
+    assert 'n.document_id=$2' in cte_part
+
+    await single.search('')
+    assert 'WITH node_hits AS (' not in log[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_atree_search_prioritizes_bm25_hits_beyond_catalog_limit_and_pages_outline():
+    from docai.search import atree_search
+    from docai.tree import DocIndex, build_tree
+
+    trees = []
+    for i in range(1, 51):
+        did = f'doc-{i:03d}'
+        body = '# Vertrag\nSonderkündigungsklausel beträgt 14 Tage.' if i == 48 else f'# Akte {i}\nStandardtext Nummer {i}.'
+        trees.append(build_tree(Doc.from_pages([body], filename=f'{did}.pdf', id=did)))
+    idx = DocIndex.from_trees(trees)
+    seen = []
+
+    async def nav_llm(prompt, schema=None, images=None):
+        seen.append(prompt)
+        if len(seen) == 1: return dict(action='outline', document_id=None, offset=40, limit=10)
+        return dict(action='finish', unit_ids=[], reasoning='checked catalog paging')
+
+    res = await atree_search(idx, 'Sonderkündigungsklausel', llm=nav_llm, max_rounds=3)
+    cat = res.trace[0]['result']
+    assert len(cat['documents']) == 40 and cat['total'] == 50 and cat['has_more'] is True and cat['next_offset'] == 40
+    assert cat['documents'][0]['document_id'] == 'doc-048'
+    paged = res.trace[2]['result']
+    assert len(paged['documents']) == 10 and paged['documents'][0]['document_id'] == 'doc-041' and paged['next_offset'] is None
+    assert res.units and res.units[0]['document_id'] == 'doc-048'

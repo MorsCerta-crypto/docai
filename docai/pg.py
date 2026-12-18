@@ -62,7 +62,8 @@ def fts_sql(
         or_cond = f" OR {tsv_col} @@ to_tsquery('{lang}', ${oi})"
         or_rank = f"ts_rank_cd({tsv_col}, to_tsquery('{lang}', ${oi}))"
     extras = ''.join(f' OR {c}' for c in extra_conds)
-    cond = f"({tsv_col} @@ websearch_to_tsquery('{lang}', ${qi}){or_cond} OR word_similarity(${qi}, {title_col}) > {thresh}{extras})"
+    trgm = f"({title_col} ILIKE '%' || ${qi} || '%' OR (${qi} <% {title_col} AND word_similarity(${qi}, {title_col}) > {thresh}))"
+    cond = f"({tsv_col} @@ websearch_to_tsquery('{lang}', ${qi}){or_cond} OR {trgm}{extras})"
     tail = extra_rank or f'word_similarity(${qi}, {title_col})'
     rank = f"(ts_rank_cd({tsv_col}, websearch_to_tsquery('{lang}', ${qi})) * 4.0 + {or_rank} * 1.5 + {tail})"
     return cond, rank
@@ -277,24 +278,36 @@ def _search_scope(self:PostgresIndexStore, document_id, document_ids, categories
         wheres.append(f'u.{s.unit_category_col} = ANY(${len(params)}::text[])')
     return params, wheres, False
 
+# %% #b123ced0
+@patch
+def _node_scope_wheres(self:PostgresIndexStore, wheres:list[str])->list[str]:
+    s = self.schema
+    u_cat = f'u.{s.unit_category_col} =' if s.unit_category_col else ''
+    out = []
+    for w in wheres:
+        if u_cat and w.startswith(u_cat): continue
+        if s.node_type_col and w == f"u.{s.node_type_col}='unit'": out.append(f"n.{s.node_type_col}='node'")
+        elif w.startswith('u.'): out.append('n.' + w[2:])
+        else: out.append(w)
+    return out
+
+
+@patch
+def _node_search_cond(self:PostgresIndexStore, q_idx:int, has_or:bool)->str:
+    s = self.schema
+    node_or = f" OR {s.node_tsv('n')} @@ to_tsquery('{s.lang}', ${q_idx + 1})" if has_or else ''
+    return f"({s.node_tsv('n')} @@ websearch_to_tsquery('{s.lang}', ${q_idx}){node_or} OR n.summary ILIKE '%' || ${q_idx} || '%' OR n.title ILIKE '%' || ${q_idx} || '%' OR (${q_idx} <% n.title AND word_similarity(${q_idx}, n.title) > {self.thresh}))"
+
 # %% #00db6743
 @patch
 def _search_condition(self:PostgresIndexStore, q, params):
     s = self.schema
     q_idx = len(params) + 1
-    n_tenant = f'n.{s.tenant_col}=u.{s.tenant_col} AND ' if s.tenant_col else ''
-    n_type = f"n.{s.node_type_col}='node' AND " if s.node_type_col else ''
-    node_hit = f"""EXISTS (SELECT 1 FROM {s.nodes_table} n WHERE {n_tenant}{n_type}n.document_id=u.document_id
-        AND jsonb_exists(n.unit_ids, u.{s.unit_id_col}) AND ({s.node_tsv('n')} @@ websearch_to_tsquery('{s.lang}', ${q_idx})
-        OR COALESCE(n.summary, '') ILIKE '%' || ${q_idx} || '%' OR COALESCE(n.key_items::text, '') ILIKE '%' || ${q_idx} || '%'
-        OR word_similarity(${q_idx}, n.title) > {self.thresh}))"""
-    extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"COALESCE(u.summary, '') ILIKE '%' || ${q_idx} || '%'",
-        f"d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'", node_hit)
-    rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, COALESCE(NULLIF(u.text, ''), u.summary, '')), CASE WHEN {node_hit} THEN 0.8 ELSE 0.0 END)"
+    extra = (f"u.text ILIKE '%' || ${q_idx} || '%'", f"u.summary ILIKE '%' || ${q_idx} || '%'")
+    rank_tail = f"greatest(word_similarity(${q_idx}, u.{s.unit_heading_col}), word_similarity(${q_idx}, COALESCE(NULLIF(u.text, ''), u.summary, '')), CASE WHEN nh.unit_id IS NOT NULL THEN 0.8 ELSE 0.0 END)"
     cond, rank_sql = fts_sql(q, params, lang=s.lang, tsv_col=s.unit_tsv('u'), title_col=f'u.{s.unit_heading_col}',
         thresh=self.thresh, extra_conds=extra, extra_rank=rank_tail)
     return cond, rank_sql
-
 
 # %% #7c5951a9
 def _search_hit(r, query):
@@ -316,17 +329,42 @@ async def search(self:PostgresIndexStore, query:str, *, categories:list[str]|Non
     params, wheres, empty = self._search_scope(document_id, document_ids, categories)
     if empty: return dict(hits=[], total=0, next_offset=None)
     q = str(query or '').strip()
-    if q:
-        cond, rank_sql = self._search_condition(q, params)
-        wheres.append(cond)
-    else: rank_sql = '1.0'
-    where_sql = ' AND '.join(wheres) or 'TRUE'
     row_col = f'u.{s.unit_row_id_col} AS row_id, ' if s.unit_row_id_col else ''
     cat_col = f'u.{s.unit_category_col} AS category, ' if s.unit_category_col else ''
-    sql = f"""SELECT {row_col}u.{s.unit_id_col} AS uid, u.document_id, d.{s.doc_name_col} AS filename, u.locator,
-        {cat_col}u.text, u.summary, {rank_sql} AS score
-        FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id WHERE {where_sql}
+    where_sql = ' AND '.join(wheres) or 'TRUE'
+    if q:
+        q_idx = len(params) + 1
+        unit_cond, rank_sql = self._search_condition(q, params)
+        node_where = ' AND '.join([*self._node_scope_wheres(wheres), self._node_search_cond(q_idx, len(params) > q_idx)])
+        sql = f"""WITH node_hits AS (
+            SELECT DISTINCT n.document_id, uid_elem AS unit_id
+            FROM {s.nodes_table} n JOIN {s.docs_table} d ON d.id=n.document_id
+            CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(n.unit_ids, '[]'::jsonb)) AS uid_elem
+            WHERE {node_where}
+        ), matched AS (
+            SELECT u.document_id, u.{s.unit_id_col} AS unit_id
+            FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
+            WHERE {where_sql} AND {unit_cond}
+            UNION
+            SELECT u.document_id, u.{s.unit_id_col} AS unit_id
+            FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id
+            WHERE {where_sql} AND d.{s.doc_name_col} ILIKE '%' || ${q_idx} || '%'
+            UNION
+            SELECT nh.document_id, nh.unit_id FROM node_hits nh
+        )
+        SELECT {row_col}u.{s.unit_id_col} AS uid, u.document_id, d.{s.doc_name_col} AS filename, u.locator,
+            {cat_col}u.text, u.summary, {rank_sql} AS score
+        FROM matched m
+        JOIN {s.units_table} u ON u.document_id=m.document_id AND u.{s.unit_id_col}=m.unit_id
+        JOIN {s.docs_table} d ON d.id=u.document_id
+        LEFT JOIN node_hits nh ON nh.document_id=u.document_id AND nh.unit_id=u.{s.unit_id_col}
+        WHERE {where_sql}
         ORDER BY score DESC, d.{s.doc_name_col}, u.ordinal OFFSET {int(offset)} LIMIT {int(limit)+1}"""
+    else:
+        sql = f"""SELECT {row_col}u.{s.unit_id_col} AS uid, u.document_id, d.{s.doc_name_col} AS filename, u.locator,
+            {cat_col}u.text, u.summary, 1.0 AS score
+            FROM {s.units_table} u JOIN {s.docs_table} d ON d.id=u.document_id WHERE {where_sql}
+            ORDER BY score DESC, d.{s.doc_name_col}, u.ordinal OFFSET {int(offset)} LIMIT {int(limit)+1}"""
     rows = await pg_fetch(self.db, sql, params)
     hits = [_search_hit(r, q) for r in rows[:limit]]
     return dict(hits=hits, total=offset + len(rows), next_offset=offset + limit if len(rows) > limit else None)
