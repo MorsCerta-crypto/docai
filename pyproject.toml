@@ -77,3 +77,4 @@ tst_flags = "notest ocr"
 [[tool.uv.index]]
 name = "ease"
 url = "https://pypi.ease-ai.de/simple/"
+explicit = true
