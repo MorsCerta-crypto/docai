@@ -24,5 +24,6 @@ jobs:
       - id: docs
         uses: AnswerDotAI/workflows/ship-docs@master
         env:
+          UV_INDEX: ease=https://pypi.ease-ai.de/simple/
           UV_INDEX_EASE_USERNAME: ease
           UV_INDEX_EASE_PASSWORD: ${{ secrets.EASE_PYPI_PASSWORD }}

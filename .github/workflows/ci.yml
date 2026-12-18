@@ -30,6 +30,7 @@ jobs:
     steps:
       - uses: AnswerDotAI/workflows/ship-ci@master
         env:
+          UV_INDEX: ease=https://pypi.ease-ai.de/simple/
           UV_INDEX_EASE_USERNAME: ease
           UV_INDEX_EASE_PASSWORD: ${{ secrets.EASE_PYPI_PASSWORD }}
         with:
