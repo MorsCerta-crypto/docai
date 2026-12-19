@@ -12,7 +12,7 @@ Docs: https://MorsCerta-crypto.github.io/docai/read.md"""
 
 # %% auto #0
 __all__ = ['NamedFile', 'ImageQuality', 'DEFAULT_MISTRAL_OCR_BASE', 'DEFAULT_MISTRAL_OCR_MODEL', 'ArchiveLimits',
-           'ArchiveInspection', 'inspect_archive', 'decode_text', 'strip_html', 'parse_email_bytes',
+           'ArchiveInspection', 'ArchiveError', 'inspect_archive', 'decode_text', 'strip_html', 'parse_email_bytes',
            'extract_msg_fallback', 'expand_container', 'text_quality', 'prepare_image', 'chunk_image', 'VisionConfig',
            'cap_image_bytes', 'prepare_vision_images', 'render_pages', 'render_page_image', 'clear_page_image_cache',
            'render_page_image_cached', 'read_xlsx_doc', 'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc',
@@ -58,6 +58,13 @@ class ArchiveInspection:
 
     @property
     def diagnostic(self)->str: return '; '.join(self.issues)
+
+# %% #54b348c7
+class ArchiveError(ValueError):
+    "Archive or container processing failure carrying a machine-readable `code` and `issues`."
+    def __init__(self, message:str, code:str='unsafe_archive', issues:list[str]|None=None):
+        super().__init__(message)
+        self.code, self.issues = code, list(issues or ())
 
 # %% #6d1a2e58
 def _archive_entry_issues(info, lim, check_encrypted, check_ooxml_embedded):
@@ -172,9 +179,9 @@ def extract_msg_fallback(content:bytes)->str:
 
 # %% #e5624fab
 def _expand_zip(content, limits, max_depth, expand_email, recursive, _depth):
-    if _depth >= max_depth: raise ValueError(f'Nested archives exceed max_depth ({max_depth}).')
+    if _depth >= max_depth: raise ArchiveError(f'Nested archives exceed max_depth ({max_depth}).', code='archive_max_depth')
     insp = inspect_archive(content, limits=limits)
-    if not insp.safe: raise ValueError(f'Unsafe archive: {insp.diagnostic}')
+    if not insp.safe: raise ArchiveError(f'Unsafe archive ({insp.code}): {insp.diagnostic}', code=insp.code, issues=insp.issues)
     out = []
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
         for info in zf.infolist():
@@ -205,7 +212,9 @@ def expand_container(
         parsed = parse_email_bytes(content, include_attachments=True)
         out = [(filename, content)]
         for att_name, att_bytes in parsed['attachments']:
-            if att_bytes: out.extend(expand_container(att_name, att_bytes, limits=limits, max_depth=max_depth, expand_email=expand_email, _depth=_depth + 1))
+            if att_bytes:
+                out.extend(expand_container(att_name, att_bytes, limits=limits, max_depth=max_depth,
+                    expand_email=expand_email, recursive=recursive, _depth=_depth + 1))
         return out
     return [(filename, content)]
 

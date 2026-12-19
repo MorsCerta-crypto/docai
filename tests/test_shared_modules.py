@@ -3,7 +3,7 @@ import httpx, pytest
 from docai.core import Doc, Page
 from docai.extract import aclassify_pages
 from docai.office import preview_xlsx_tables, render_xlsx, validate_xlsx
-from docai.read import aread_doc, expand_container, inspect_archive, make_mistral_ocr
+from docai.read import ArchiveError, ArchiveLimits, aread_doc, expand_container, inspect_archive, make_mistral_ocr
 
 
 @pytest.mark.asyncio
@@ -46,13 +46,37 @@ async def test_mistral_ocr_retries_transient_503():
 def test_expand_container_rejects_traversal_and_depth_limit():
     bad_zip = io.BytesIO()
     with zipfile.ZipFile(bad_zip, 'w') as zf: zf.writestr('../evil.txt', 'x')
-    with pytest.raises(ValueError, match='Unsafe archive'): expand_container('bad.zip', bad_zip.getvalue())
+    with pytest.raises(ArchiveError, match='Unsafe archive') as exc: expand_container('bad.zip', bad_zip.getvalue())
+    assert exc.value.code == 'unsafe_archive' and exc.value.issues
+    with pytest.raises(ArchiveError) as exc: expand_container('broken.zip', b'not a zip')
+    assert exc.value.code == 'invalid_archive'
     assert inspect_archive(b'not a zip', allow_non_zip=True).safe is True
     inner = io.BytesIO()
     with zipfile.ZipFile(inner, 'w') as zf: zf.writestr('a.txt', 'ok')
     outer = io.BytesIO()
     with zipfile.ZipFile(outer, 'w') as zf: zf.writestr('nested.zip', inner.getvalue())
-    with pytest.raises(ValueError, match='max_depth'): expand_container('outer.zip', outer.getvalue(), max_depth=1)
+    with pytest.raises(ArchiveError) as exc: expand_container('big.zip', outer.getvalue(), limits=ArchiveLimits(max_bytes=10))
+    assert exc.value.code == 'archive_too_large'
+    with pytest.raises(ArchiveError, match='max_depth') as exc: expand_container('outer.zip', outer.getvalue(), max_depth=1)
+    assert exc.value.code == 'archive_max_depth'
+
+
+def test_expand_container_eml_forwards_recursive():
+    from email.message import EmailMessage
+    inner, outer = io.BytesIO(), io.BytesIO()
+    with zipfile.ZipFile(inner, 'w') as zf: zf.writestr('deep.txt', 'inside')
+    with zipfile.ZipFile(outer, 'w') as zf:
+        zf.writestr('top.txt', 'hello')
+        zf.writestr('nested.zip', inner.getvalue())
+    msg = EmailMessage()
+    msg['Subject'] = 'Bundle'
+    msg.set_content('See attachment')
+    msg.add_attachment(outer.getvalue(), maintype='application', subtype='zip', filename='bundle.zip')
+    raw = msg.as_bytes()
+    non_rec = [name for name, _ in expand_container('mail.eml', raw, expand_email=True, recursive=False, max_depth=2)]
+    assert non_rec == ['mail.eml', 'top.txt', 'nested.zip']
+    rec = [name for name, _ in expand_container('mail.eml', raw, expand_email=True, recursive=True, max_depth=3)]
+    assert rec == ['mail.eml', 'top.txt', 'deep.txt']
 
 
 @pytest.mark.asyncio
