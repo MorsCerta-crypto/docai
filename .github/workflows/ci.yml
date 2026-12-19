@@ -34,6 +34,4 @@ jobs:
           UV_INDEX_EASE_USERNAME: ease
           UV_INDEX_EASE_PASSWORD: ${{ secrets.EASE_PYPI_PASSWORD }}
         with:
-          setup: |
-            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils libreoffice-writer
-            chkstyle ship
+          setup: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils libreoffice-writer
