@@ -651,10 +651,10 @@ def _pdf_outline(item, pages)->list[dict]:
 async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False,
     ocr_backend:str='none', ocr_language:str='de', force_ocr:bool=False)->Doc:
     import xberg
-    ocr_cfg = xberg.OcrConfig(enabled=True, backend=ocr_backend, language=[ocr_language]) if ocr else None
+    ocr_cfg = xberg.OcrConfig(enabled=True, backend=ocr_backend, language=[ocr_language]) if (ocr and ocr_backend and ocr_backend != 'none') else None
     pdf_cfg = xberg.PdfConfig(hierarchy=xberg.HierarchyConfig(enabled=True)) if mime == 'application/pdf' else None
     cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=ocr_cfg, pdf_options=pdf_cfg,
-        include_document_structure=bool(mime == 'application/pdf'), force_ocr=bool(ocr and force_ocr), disable_ocr=not ocr)
+        include_document_structure=bool(mime == 'application/pdf'), force_ocr=bool(ocr_cfg and force_ocr), disable_ocr=ocr_cfg is None)
     item, error = None, ''
     try:
         res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)

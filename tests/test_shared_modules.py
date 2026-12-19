@@ -315,3 +315,10 @@ async def test_asplit_doc_metadata_and_group_page_sections_empty_certain():
         PageDecision(page=2, categories=['invoice'], certain=False),
         PageDecision(page=4, categories=[], certain=True, continuation=True)])
     assert uncertain == [2, 4]
+
+
+@pytest.mark.asyncio
+async def test_aread_doc_ocr_true_with_default_none_backend():
+    from pathlib import Path
+    doc = await aread_doc(Path('tests/fixtures/documents/xberg-fixture.pdf'), ocr=True)
+    assert doc.metadata.get('ocr_used') is False and doc.n_pages >= 1
