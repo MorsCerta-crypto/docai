@@ -23,6 +23,21 @@ jobs:
           python-version: '3.13'
           enable-cache: false
       - run: uv build --python 3.13 --no-sources
+      - name: Publish to private PyPI index
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          HETZNER_S3_ACCESS_KEY: ${{ secrets.HETZNER_S3_ACCESS_KEY }}
+          HETZNER_S3_SECRET_KEY: ${{ secrets.HETZNER_S3_SECRET_KEY }}
+          UV_INDEX_EASE_USERNAME: ease
+          UV_INDEX_EASE_PASSWORD: ${{ secrets.EASE_PYPI_PASSWORD }}
+          UV_INDEX_EASE_URL: https://pypi.ease-ai.de/simple/
+        run: |
+          if [ -n "$HETZNER_S3_ACCESS_KEY" ] && [ -n "$HETZNER_S3_SECRET_KEY" ]; then
+            uv run --no-project --find-links dist --with solvehetzner --with boto3 \
+              python -c "from solvehetzner.ops import publish_wheel; print(publish_wheel('dist', 'ease-pypi', region='fsn1'))"
+          else
+            echo "::warning::HETZNER_S3_ACCESS_KEY/HETZNER_S3_SECRET_KEY missing; skipping pypi.ease-ai.de publish"
+          fi
       - name: Create GitHub Release
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
