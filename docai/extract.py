@@ -399,7 +399,7 @@ def group_page_sections(
         dec = by_page.get(num)
         cats = list(dict.fromkeys(dec.categories)) if dec else []
         if dec and dec.continuation and not cats and dec.certain: cats = list(previous)
-        if not dec or not dec.certain:
+        if not dec or not dec.certain or (dec.continuation and not cats):
             uncertain.append(num)
             cats = []
         for cat in cats:

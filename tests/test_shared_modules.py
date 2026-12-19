@@ -310,7 +310,8 @@ async def test_asplit_doc_metadata_and_group_page_sections_empty_certain():
     parts = await asplit_doc(doc, llm=fake_llm)
     assert [(p.metadata['doc_type'], p.metadata['identifier'], p.metadata['uncertain']) for p in parts] == [
         ('invoice', 'INV-1', False), ('invoice', 'INV-2', True)]
-    _, uncertain = group_page_sections([1, 2], [
+    _, uncertain = group_page_sections([1, 2, 4], [
         PageDecision(page=1, categories=[], certain=True),
-        PageDecision(page=2, categories=['invoice'], certain=False)])
-    assert uncertain == [2]
+        PageDecision(page=2, categories=['invoice'], certain=False),
+        PageDecision(page=4, categories=[], certain=True, continuation=True)])
+    assert uncertain == [2, 4]
