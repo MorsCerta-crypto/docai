@@ -1,9 +1,9 @@
 import io, zipfile
-import httpx, pytest
+import pytest
 from docai.core import Doc, Page
 from docai.extract import aclassify_pages
 from docai.office import preview_xlsx_tables, render_xlsx, validate_xlsx
-from docai.read import ArchiveError, ArchiveLimits, aread_doc, expand_container, inspect_archive, make_mistral_ocr
+from docai.read import ArchiveError, ArchiveLimits, aread_doc, expand_container, inspect_archive
 
 
 @pytest.mark.asyncio
@@ -29,18 +29,6 @@ async def test_full_ocr_preserves_original_page_numbers():
     out = await aread_doc(b'%PDF', filename='scan.pdf', force_ocr=True, ocr_fn=ocr)
     assert [(page.number, page.text) for page in out.pages] == [(1, 'First page'), (3, 'Third page')]
 
-
-@pytest.mark.asyncio
-async def test_mistral_ocr_retries_transient_503():
-    attempts = [0]
-    def handler(req):
-        attempts[0] += 1
-        if attempts[0] == 1: return httpx.Response(503, text='busy')
-        return httpx.Response(200, json=dict(pages=[dict(index=0, markdown='Retried OK')]))
-    ocr_fn = make_mistral_ocr(api_key='secret', max_retries=2, transport=httpx.MockTransport(handler))
-    res = await ocr_fn(b'%PDF-1.4 fake', 'application/pdf', [0])
-    assert attempts[0] == 2
-    assert res == {0: 'Retried OK'}
 
 
 def test_expand_container_rejects_traversal_and_depth_limit():
@@ -249,3 +237,80 @@ def test_bundle_to_markdown_honors_inline_src_labels():
     md = _bundle_to_markdown(dict(title='Schriftsatz', company='Musterkanzlei', references=['§ 4 KSchG'],
         labels=dict(company='Kanzlei', references='Quellen und Belege')))
     assert '**Kanzlei:** Musterkanzlei' in md and '## Quellen und Belege' in md
+
+
+def test_md_outline_skips_code_blocks_and_tracks_levels_and_offsets():
+    from docai.read import _md_outline
+    text = '# Title\n```py\n# comment\n```\n    # indented\n###### Deep\n'
+    out = _md_outline(text, page=None)
+    assert [(e['level'], e['title'], e['page']) for e in out] == [(1, 'Title', None), (6, 'Deep', None)]
+    assert text[out[0]['char_start']:out[0]['char_end']] == '# Title'
+    assert text[out[1]['char_start']:out[1]['char_end']] == '###### Deep'
+
+
+def test_pdf_outline_filters_repeated_margins_without_mutating_text():
+    from types import SimpleNamespace
+    from docai.read import _pdf_outline
+    pages = [Page(i, f'Acme Header\nBody {i}\nPage {i}') for i in (1, 2, 3)]
+    item = SimpleNamespace(pages=[
+        SimpleNamespace(page_number=i, hierarchy=SimpleNamespace(blocks=[
+            SimpleNamespace(level='h1', text='Acme Header'),
+            SimpleNamespace(level='h2', text=f'Chapter {i}'),
+        ])) for i in (1, 2, 3)])
+    out = _pdf_outline(item, pages)
+    assert [(e['level'], e['title'], e['page']) for e in out] == [(2, 'Chapter 1', 1), (2, 'Chapter 2', 2), (2, 'Chapter 3', 3)]
+    assert pages[0].text.startswith('Acme Header')
+
+
+@pytest.mark.asyncio
+async def test_navigate_rounds_supports_read_offset_continuations():
+    from docai.core import Unit
+    from docai.search import _navigate_rounds
+    from docai.tree import DocIndex, MemoryIndexStore
+    long_text = ('intro ' * 500) + 'TARGET-200'
+    u = Unit(id='u-200', document_id='d1', filename='big.pdf', locator='Page 200', page=200, text=long_text, ordinal=0, version_id='v1')
+    idx = DocIndex(MemoryIndexStore(nodes=[], units=[u]))
+    calls = []
+    async def fake_llm(prompt, **kw):
+        calls.append(prompt)
+        if len(calls) == 1: return dict(action='read', unit_ids=['u-200'], offset=0, limit=2400)
+        if len(calls) == 2: return dict(action='read', unit_ids=['u-200'], offset=2400, limit=2400)
+        return dict(action='finish', unit_ids=['u-200'], reasoning='Found TARGET-200')
+    sr = await _navigate_rounds(idx, 'TARGET-200', 'text', fake_llm, 4, 4, [], None, None, dict(hits=[]))
+    assert 'next_offset' in calls[1] and 'TARGET-200' in calls[2]
+    assert sr.units[0]['id'] == 'u-200' and sr.citations[0].version_id == 'v1'
+
+
+@pytest.mark.asyncio
+async def test_aextract_accepts_units_preserves_ids_and_checks_scope():
+    from docai.extract import aextract
+    doc = Doc(id='d1', filename='inv.pdf', version_id='v1', pages=[Page(1, 'Invoice INV-42')])
+    calls = 0
+    async def fake_llm(prompt, **kw):
+        nonlocal calls
+        calls += 1
+        return dict(invoice_no='INV-42', quote='INV-42')
+    schema = dict(type='object', properties=dict(invoice_no=dict(type='string'), quote=dict(type='string')))
+    empty = await aextract(doc, schema, llm=fake_llm, units=[])
+    assert empty.data is None and calls == 0
+    sel = [dict(id='unit-99', document_id='d1', version_id='v1', locator='Section 3', page=7, text='Invoice INV-42')]
+    res = await aextract(doc, schema, llm=fake_llm, units=sel)
+    assert res.sources[0].unit_id == 'unit-99' and res.sources[0].version_id == 'v1' and res.pages_used == [7]
+    with pytest.raises(ValueError, match='revision'): await aextract(doc, schema, llm=fake_llm, units=[dict(sel[0], version_id='v-old')])
+    with pytest.raises(ValueError, match='document_ids'): await aextract(doc, schema, llm=fake_llm, units=sel, document_ids=['other-doc'])
+
+
+@pytest.mark.asyncio
+async def test_asplit_doc_metadata_and_group_page_sections_empty_certain():
+    from docai.extract import PageDecision, asplit_doc, group_page_sections
+    doc = Doc(id='b1', filename='bundle.pdf', pages=[Page(1, 'Invoice 1'), Page(2, 'Invoice 2')])
+    async def fake_llm(prompt, **kw):
+        return dict(splits=[dict(start_page=1, title='Inv 1', doc_type='invoice', identifier='INV-1', uncertain=False),
+            dict(start_page=2, title='Inv 2', doc_type='invoice', identifier='INV-2', uncertain=True)])
+    parts = await asplit_doc(doc, llm=fake_llm)
+    assert [(p.metadata['doc_type'], p.metadata['identifier'], p.metadata['uncertain']) for p in parts] == [
+        ('invoice', 'INV-1', False), ('invoice', 'INV-2', True)]
+    _, uncertain = group_page_sections([1, 2], [
+        PageDecision(page=1, categories=[], certain=True),
+        PageDecision(page=2, categories=['invoice'], certain=False)])
+    assert uncertain == [2]

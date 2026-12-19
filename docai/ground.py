@@ -12,14 +12,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/ground.md"""
 
 # %% auto #0
 __all__ = ['OCR_WORD_CONFIDENCE', 'FIELD_KINDS', 'FieldKind', 'find_fuzzy_span', 'verify_quote', 'locate_quote', 'field_matches',
-           'GroundedResult', 'aextract_grounded', 'extract_grounded', 'reconcile_pages', 'VisualPage',
-           'read_visual_page', 'read_visual_pages', 'visual_prompt', 'detail_regions', 'crop_image_region',
-           'VisionEvidence', 'normalize_bbox', 'pdf_word_boxes', 'visual_page_words', 'locate_quote_bbox',
-           'verify_vision_evidence', 'crop_normalized_bbox', 'check_field_kind', 'FieldEvidence',
-           'verify_field_evidence', 'normalize_ocr_language']
+           'GroundedResult', 'aextract_grounded', 'extract_grounded', 'reconcile_pages', 'VisualPage', 'detail_regions',
+           'crop_image_region', 'VisionEvidence', 'normalize_bbox', 'pdf_word_boxes', 'visual_page_words',
+           'locate_quote_bbox', 'verify_vision_evidence', 'crop_normalized_bbox', 'check_field_kind', 'FieldEvidence',
+           'verify_field_evidence']
 
 # %% #64468859
-import asyncio, base64, csv, difflib, io, json, math, os, re, shutil, subprocess
+import base64, csv, difflib, io, math, re, shutil, subprocess
 import xml.etree.ElementTree as ET
 from statistics import median
 from PIL import Image, ImageOps
@@ -29,9 +28,7 @@ from fastcore.aio import run_sync
 from fastcore.meta import delegates
 from .core import Mode, Quote, check_mode, norm_ws
 from .llm import acall_llm
-from .read import normalize_ocr_language
 
-_all_ = ['normalize_ocr_language']
 
 from fastcore.basics import patch
 
@@ -272,42 +269,9 @@ def _table_boxes(image:Image.Image, text_height:float)->list[tuple]:
     return [_region_bounds([*grp['rows'], *(vertical[idx] for idx in grp['columns'])])
         for grp in groups if len(grp['rows']) >= 2]
 
-# %% #d2d12540
-def _ocr_words(data:bytes, language:str)->str:
-    res = subprocess.run(['tesseract', 'stdin', 'stdout', '-l', language, 'tsv'], input=data,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=True, env=dict(os.environ, OMP_THREAD_LIMIT='1'))
-    return res.stdout.decode('utf-8')
-
-# %% #a225e6ee
-def read_visual_page(data:bytes, number:int=1, language:str='deu')->VisualPage:
-    "Read word coordinates, horizontal text marks, and table bounding boxes from original page pixels."
-    raw = dict(original=_ocr_words(data, normalize_ocr_language('tesseract', language)))
-    words = _word_boxes(raw['original'])
-    with Image.open(io.BytesIO(data)) as image:
-        height = median(w['box'][3] - w['box'][1] for w in words) if words else 12
-        lines = [b for b in _horizontal_lines(image, max(24, int(2.5 * height))) if b[3] - b[1] < 0.5 * height]
-        return VisualPage(number, image.size, words, _graphic_marks(lines, words), _table_boxes(image, height), raw)
-
 # %% #b0415d42
 def _raw_img_bytes(image:bytes|dict)->bytes:
     return image if isinstance(image, (bytes, bytearray)) else base64.b64decode(image['data_url'].split(',', 1)[1])
-
-# %% #dd1c3f4e
-async def read_visual_pages(images:list[bytes|dict], language:str='deu')->list[VisualPage]:
-    "Run `read_visual_page` concurrently over raw bytes or `data_url` image dicts."
-    return list(await asyncio.gather(*(asyncio.to_thread(read_visual_page, _raw_img_bytes(img),
-        img.get('page', idx + 1) if isinstance(img, dict) else idx + 1, language) for idx, img in enumerate(images))))
-
-# %% #9b5452a5
-def visual_prompt(pages:list[VisualPage])->str:
-    "Describe pixel marks and word coordinates as evidence to verify against original page images."
-    values = []
-    for page in pages:
-        marks = [dict(kind=m['kind'], box=m['box'], words=[[w['text'], *w['box']]
-            for w in m['words'] if w['confidence'] >= OCR_WORD_CONFIDENCE]) for m in page.marks]
-        values.append(dict(page=page.number, size=page.size, marks=marks))
-    return ('\n\nPixel/OCR evidence: word boxes use original page pixels [text,x0,y0,x1,y1]. Marks are detected horizontal lines through or below those words. Verify the exact text in the images; crossed words can be misread by OCR. Table borders and underlined headings are not historical entries. A marked fragment does not invalidate the unmarked remainder.\n'
-        + json.dumps(values, ensure_ascii=False, separators=(',', ':')))
 
 # %% #73b19128
 def detail_regions(page:VisualPage):

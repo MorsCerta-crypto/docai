@@ -148,6 +148,27 @@ async def _extract_batches(batches, units, img_map, schema, llm, mode, known, gr
     return data, quotes, [u for u in unv_all if u not in {q.quote for q in quotes}]
 
 # %% #31c9bfad
+def _pages_and_units_from_selection(d, selected, mode, document_ids):
+    allowed = {str(x) for x in document_ids} if document_ids is not None else None
+    pages, units = [], []
+    for i, u in enumerate(selected, 1):
+        uid = str(u.get('id') or u.get('unit_id') or '')
+        doc_id = str(u.get('document_id') or d.id or '')
+        ver_id = str(u.get('version_id') or '')
+        if allowed is not None and doc_id and doc_id not in allowed:
+            raise ValueError(f'Unit {uid!r} is outside allowed document_ids scope.')
+        if d.version_id and ver_id and ver_id != d.version_id:
+            raise ValueError(f'Unit {uid!r} revision {ver_id!r} does not match document revision {d.version_id!r}.')
+        pno = u.get('page')
+        loc = str(u.get('locator') or (f'Page {pno}' if pno else f'Unit {i}'))
+        txt = str(u.get('text') or '')
+        pages.append(Page(number=pno if isinstance(pno, int) else i, text=txt, locator=loc, heading=str(u.get('heading') or ''),
+            image=u.get('image'), metadata=dict(unit_id=uid, char_start=u.get('char_start'), char_end=u.get('char_end'))))
+        units.append(dict(id=uid or f'u{i}', page=pno, locator=loc, text=txt, image=u.get('image'), document_id=doc_id,
+            version_id=ver_id or d.version_id, char_start=u.get('char_start'), char_end=u.get('char_end')))
+    return pages, units
+
+# %% #85ccbccd
 async def aextract(
     doc:Doc|str|Path|bytes, # Document to extract from
     schema:Any, # Target `@dataclass`, Pydantic model, callable, or JSON schema dict
@@ -157,30 +178,43 @@ async def aextract(
     known:dict[str,Any]|None=None, # Optional pre-known field values to preserve
     grounded:bool=True, # Verify any returned `quote`/`source_quote` fields against source text
     tree:DocTree|None=None, # Optional pre-built PageIndex tree for large documents
+    units:list[dict]|None=None, # Optional pre-selected units from `asearch_units` (`[]` skips LLM calls)
+    document_ids:list[str]|None=None, # Optional allowed document ID scope checked against `units`
     max_pages:int=6, # Max pages passed to the extraction prompt
     max_chars:int=24000, # Max page text characters per extraction call before overlapping chunking
     overlap:int=400, # Character overlap between adjacent chunks of a long page
     instructions:str='', # Optional domain instructions
     field_kinds:dict[str,FieldKind]|None=None, # Optional `{field_name: field_kind}` provenance verification map
 )->ExtractionResult:
-    "Extract `schema` from `doc` in `text` or `vision` mode, narrowing large documents via PageIndex."
+    "Extract `schema` from `doc` in `text` or `vision` mode, accepting pre-selected `asearch_units` hits."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
-    pages = await _select_pages(d, schema, llm=llm, mode=mode, tree=tree, max_pages=max_pages)
-    img_map = d.page_images([p.number for p in pages]) if mode == 'vision' else {}
+    if units is not None and not units:
+        return ExtractionResult(data=None, mode=mode, sources=[], quotes=[], unverified=[], pages_used=[], evidence={})
     kinds = {k: check_field_kind(v) for k, v in (field_kinds or {}).items()}
-    word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
-    units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image,
-        words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
+    if units is not None:
+        pages, ev_units = _pages_and_units_from_selection(d, units, mode, document_ids)
+        img_map = {p.number: p.image for p in pages if p.image is not None} if mode == 'vision' else {}
+        if mode == 'vision' and not img_map and d.source_bytes:
+            img_map = d.page_images([u['page'] for u in ev_units if isinstance(u.get('page'), int)])
+        sources = [Source(document_id=u['document_id'], filename=d.filename, locator=u['locator'],
+            page=u['page'], unit_id=u['id'], version_id=u['version_id'], snippet=norm_ws(u['text'])[:200]) for u in ev_units]
+        pages_used = [u['page'] for u in ev_units if isinstance(u.get('page'), int)]
+    else:
+        pages = await _select_pages(d, schema, llm=llm, mode=mode, tree=tree, max_pages=max_pages)
+        img_map = d.page_images([p.number for p in pages]) if mode == 'vision' else {}
+        word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
+        ev_units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image,
+            words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
+        sources, pages_used = ([Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
+            unit_id=f'p{p.number}', version_id=d.version_id, snippet=norm_ws(p.text)[:200]) for p in pages], [p.number for p in pages])
     batches = _chunk_pages(pages, max_chars, overlap)
-    data, quotes, unverified = await _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds)
-    sources = [Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
-        snippet=norm_ws(p.text)[:200]) for p in pages]
-    ev = ({k: verify_field_evidence(data[k], units, field_kind=fk, viewed_units=units if mode == 'vision' else None,
+    data, quotes, unverified = await _extract_batches(batches, ev_units, img_map, schema, llm, mode, known, grounded, instructions, kinds)
+    ev = ({k: verify_field_evidence(data[k], ev_units, field_kind=fk, viewed_units=ev_units if mode == 'vision' else None,
         available_fields=set(data), revision_id=d.version_id) for k, fk in kinds.items() if k in data}
         if kinds and isinstance(data, dict) else {})
     return ExtractionResult(data=data, mode=mode, sources=sources, quotes=quotes, unverified=unverified,
-        pages_used=[p.number for p in pages], evidence=ev)
+        pages_used=pages_used, evidence=ev)
 
 # %% #bb4965cd
 @delegates(aextract)
@@ -282,15 +316,17 @@ def _split_pages(d, splits):
         seg_pages = L(p for p in d.pages if p0 <= p.number <= p1)
         if not seg_pages: continue
         title = str(sp.get('title') or f'{d.filename}#part-{i+1}')
-        out.append(Doc(id=f'{d.id}-p{p0}', filename=title, pages=seg_pages, metadata=dict(d.metadata, parent_id=d.id, start_page=p0, end_page=p1),
+        meta = dict(d.metadata, parent_id=d.id, start_page=p0, end_page=p1, doc_type=str(sp.get('doc_type') or ''),
+            identifier=str(sp.get('identifier') or ''), uncertain=bool(sp.get('uncertain', False)))
+        out.append(Doc(id=f'{d.id}-p{p0}', filename=title, pages=seg_pages, metadata=meta,
             source_bytes=d.source_bytes, mime_type=d.mime_type, version_id=d.version_id))
     return out or L([d])
 
 # %% #d64dd368
 def _split_window_prompt(win, targets, ctx_nums):
-    previews = '\n'.join(f'Page {p.number}{" (context)" if p.number in ctx_nums else ""}: {norm_ws(p.text)[:240]}' for p in win)
+    previews = '\n'.join(f'Page {p.number}{" (context)" if p.number in ctx_nums else ""}: {norm_ws(p.text)[:400]}' for p in win)
     scope = f' Only report start pages within {[p.number for p in targets]}.' if ctx_nums else ''
-    return f'Identify 1-based page numbers where each distinct document starts in this bundle.{scope}\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "..."}}]}}\n\n{previews}'
+    return (f'Identify 1-based page numbers where each distinct document starts in this bundle. Separate two distinct documents even when they share the same type (e.g. two invoices with different invoice numbers). Keep attachments with their parent document when they belong to it. Set "uncertain": true for ambiguous boundaries.{scope}\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "...", "doc_type": "...", "identifier": "...", "uncertain": false}}]}}\n\n{previews}')
 
 async def asplit_doc(
     doc:Doc|str|Path|bytes, # Multi-document bundle to split
@@ -300,7 +336,7 @@ async def asplit_doc(
     batch_size:int=12, # Target pages inspected per LLM call
     overlap:int=1, # Leading context pages carried from the previous batch
 )->L:
-    "Split a multi-document bundle into separate `Doc` objects using overlapping page batches."
+    "Split a multi-document bundle into separate `Doc` objects with `doc_type`, `identifier`, and `uncertain` metadata."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if d.n_pages <= 1: return L([d])
@@ -313,9 +349,8 @@ async def asplit_doc(
         allowed = {p.number for p in targets}
         for s in (res.get('splits') or []):
             if str(s.get('start_page', '')).isdigit() and (pn := int(s['start_page'])) in allowed and pn not in by_page:
-                by_page[pn] = dict(s, start_page=pn)
+                by_page[pn] = dict(s, start_page=pn, uncertain=bool(s.get('uncertain', False)))
     return _split_pages(d, [by_page[k] for k in sorted(by_page)]) if by_page else L([d])
-
 
 # %% #d2f11f46
 @delegates(asplit_doc)
@@ -364,7 +399,7 @@ def group_page_sections(
         dec = by_page.get(num)
         cats = list(dict.fromkeys(dec.categories)) if dec else []
         if dec and dec.continuation and not cats and dec.certain: cats = list(previous)
-        if not dec or not dec.certain or not cats:
+        if not dec or not dec.certain:
             uncertain.append(num)
             cats = []
         for cat in cats:
