@@ -18,12 +18,14 @@ __all__ = ['IndexHit', 'search_origin', 'bm25_search', 'SearchResult', 'asearch_
 import json, math, re
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from fastcore.aio import run_sync
+from fastcore.aio import maybe_await, run_sync
 from fastcore.basics import patch
 from fastcore.meta import delegates
 from .core import Doc, Mode, Source, Unit, check_mode, norm_ws
 from .llm import acall_llm
 from .tree import DocIndex, DocTree, IndexStore, abuild_tree
+from .ground import verify_sources
+
 
 # %% #2c1826a0
 @dataclass
@@ -43,13 +45,20 @@ class IndexHit:
             origin=self.origin, score=self.score, snippet=self.snippet, categories=list(self.categories))
 
 # %% #bdd64fd4
-def _terms(text:str)->list[str]: return [t for t in re.findall(r'[\w-]+', str(text or '').casefold()) if len(t) >= 2]
+_DE_SUFFIXES = ('ungen', 'keiten', 'heiten', 'schaft', 'lichen', 'ische', 'isch', 'ung', 'ern', 'en', 'er', 'es', 'em', 'e', 'n', 's')
+
+def _de_stem(tok:str)->str: return next((tok[:-len(s)] for s in _DE_SUFFIXES if len(tok) - len(s) >= 4 and tok.endswith(s)), tok)
+
+def _terms(text:str)->list[str]:
+    toks = [t for t in re.findall(r'[\w-]+', str(text or '').casefold()) if len(t) >= 2]
+    return [x for t in toks for x in dict.fromkeys((t, _de_stem(t)))]
 
 def search_origin(query:str, text:str, summary:str='')->str:
     "Distinguish a literal match in original text (`'original'`) from a summary-only match (`'summary'`)."
-    qs = _terms(query)
-    hay = str(text or '').casefold()
-    return 'original' if qs and all(t in hay for t in qs) else 'summary'
+    qs = [t for t in re.findall(r'[\w-]+', str(query or '').casefold()) if len(t) >= 2]
+    hay, hay_terms = str(text or '').casefold(), set(_terms(text))
+    return 'original' if qs and all(t in hay or _de_stem(t) in hay_terms for t in qs) else 'summary'
+
 
 # %% #b779a508
 def _bm25_score(toks, qs, n_docs, df, avgdl, k1, b):
@@ -107,17 +116,19 @@ def bm25_search(
 # %% #33b622b6
 @dataclass
 class SearchResult:
-    "Vectorless PageIndex search result with read units, citations, reasoning, and action trace."
+    "Vectorless PageIndex search result with read units, citations, reasoning, status, and action trace."
     query:str
     mode:Mode
     units:list[dict[str,Any]]=field(default_factory=list)
     citations:list[Source]=field(default_factory=list)
     reasoning:str=''
     trace:list[dict[str,Any]]=field(default_factory=list)
+    status:str='completed'
 
     def _repr_markdown_(self)->str:
         cites = ', '.join(f'`{c.filename}` ({c.locator})' for c in self.citations[:6]) or 'none'
-        return f'**SearchResult** (`mode={self.mode}`, {len(self.units)} units) — {self.reasoning or "Lexical retrieval"}\n\nSources: {cites}'
+        return f'**SearchResult** (`mode={self.mode}`, `status={self.status}`, {len(self.units)} units) — {self.reasoning or "Lexical retrieval"}\n\nSources: {cites}'
+
 
 # %% #f10ca771
 _TREE_PROMPT = """You navigate documents without vectors using hierarchical outlines, BM25 search, and cross-references.
@@ -202,11 +213,16 @@ async def _read_action(idx, act, read_map, read_limit, want_img, read_offsets=No
     to_fetch = [uid for uid in need if uid in read_map or (budget := budget - 1) >= 0]
     fresh = [uid for uid in to_fetch if uid not in read_map]
     got = await idx.read(fresh, context=int(act.get('context', 1) or 0), include_image=want_img) if fresh else []
-    for u in got: read_map[u['id']] = u
-    shown = [read_map[uid] for uid in to_fetch if uid in read_map] + [u for u in got if u['id'] not in to_fetch]
+    kept = []
+    for u in got:
+        if u['id'] in read_map or len(read_map) < read_limit:
+            read_map[u['id']] = u
+            kept.append(u)
+    shown = [read_map[uid] for uid in to_fetch if uid in read_map] + [u for u in kept if u['id'] not in to_fetch]
     for u in shown: seen.add((u['id'], off))
     imgs = [u['image'] for u in shown if u.get('image')][:6] if want_img else None
     return [_read_chunk(u, off, win) for u in shown], imgs or None
+
 
 # %% #2eca0787
 async def _navigate_action(idx, act, query, categories, document_ids):
@@ -221,9 +237,12 @@ async def _navigate_action(idx, act, query, categories, document_ids):
     return dict(error=f'Unknown action: {kind}')
 
 # %% #b3035c49
-def _search_result(query, mode, read_map, reasoning, trace, chosen=()):
+def _search_result(query, mode, read_map, reasoning, trace, chosen=(), status='completed'):
     units = [read_map[uid] for uid in chosen if uid in read_map] or list(read_map.values())
-    return SearchResult(query=query, mode=mode, units=units, citations=_citations_from_units(units), reasoning=reasoning, trace=trace)
+    if status == 'completed' and not units: status = 'no_match'
+    return SearchResult(query=query, mode=mode, units=units, citations=_citations_from_units(units),
+        reasoning=reasoning, trace=trace, status=status)
+
 
 # %% #2e6c0a19
 async def _lexical_result(idx, initial, read_limit, want_img, query, mode, trace):
@@ -260,26 +279,36 @@ def _compact_nav_state(query, mode, remaining, trace, read_map, read_offsets):
     return json.dumps(state, ensure_ascii=False)
 
 # %% #19b360d5
-async def _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace, categories, document_ids, initial):
+async def _finish_nav_status(idx, read_map, initial, read_limit, want_img, finished):
+    status = 'completed' if finished else 'budget_exhausted'
+    if not read_map and (initial.get('hits') or []):
+        for u in await idx.read([h['unit_id'] for h in initial['hits'][:min(read_limit, 4)]], context=1, include_image=want_img):
+            if len(read_map) < read_limit: read_map[u['id']] = u
+    if not read_map:
+        snap = await idx.snapshot()
+        status = 'unreadable' if snap.get('total') and not snap.get('readable') else ('no_match' if finished else status)
+    return status
+
+
+# %% #e06484dd
+async def _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace, categories, document_ids, initial, on_progress=None):
     read_map, read_offsets, want_img = {}, set(), mode == 'vision'
-    chosen, reasoning, pending_imgs = [], '', None
+    chosen, reasoning, pending_imgs, finished = [], '', None, False
     for turn in range(max_rounds):
+        if on_progress: await maybe_await(on_progress('tree_search', turn, max_rounds))
         payload = _compact_nav_state(query, mode, max_rounds - turn, trace, read_map, read_offsets)
-        act = await acall_llm(f'{_TREE_PROMPT}\n\nTask and trace:\n{payload}', llm=llm, schema=dict, images=pending_imgs)
-        pending_imgs = None
+        act, pending_imgs = await acall_llm(f'{_TREE_PROMPT}\n\nTask and trace:\n{payload}', llm=llm, schema=dict, images=pending_imgs), None
         if not isinstance(act, dict): break
-        kind = str(act.get('action') or '')
-        if kind == 'finish':
-            chosen = [str(x) for x in (act.get('unit_ids') or []) if str(x) in read_map]
-            reasoning = str(act.get('reasoning') or '').strip()
+        if (kind := str(act.get('action') or '')) == 'finish':
+            chosen, reasoning, finished = [str(x) for x in (act.get('unit_ids') or []) if str(x) in read_map], str(act.get('reasoning') or '').strip(), True
             break
         if kind == 'read': res, pending_imgs = await _read_action(idx, act, read_map, read_limit, want_img, read_offsets)
         else: res = await _navigate_action(idx, act, query, categories, document_ids)
         trace.append(dict(action=act, result=res))
-    if not read_map and (initial.get('hits') or []):
-        for u in await idx.read([h['unit_id'] for h in initial['hits'][:min(read_limit, 4)]], context=1, include_image=want_img):
-            read_map[u['id']] = u
-    return _search_result(query, mode, read_map, reasoning, trace, chosen)
+    if on_progress: await maybe_await(on_progress('tree_search', max_rounds, max_rounds))
+    status = await _finish_nav_status(idx, read_map, initial, read_limit, want_img, finished)
+    return _search_result(query, mode, read_map, reasoning, trace, chosen, status=status)
+
 
 # %% #9bfc3b31
 async def atree_search(
@@ -292,6 +321,7 @@ async def atree_search(
     document_ids:list[str]|None=None, # Optional document ID scope
     max_rounds:int=4, # Maximum LLM navigation turns
     read_limit:int=8, # Maximum units read into context
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->SearchResult:
     "Retrieve relevant original units vectorlessly using outlines, BM25, and dual-mode (`text` or `vision`) LLM reasoning."
     check_mode(mode)
@@ -303,7 +333,8 @@ async def atree_search(
         dict(action=dict(action='search', query=query, categories=categories, document_ids=document_ids), result=initial)]
     want_img = mode == 'vision'
     if llm is None: return await _lexical_result(idx, initial, read_limit, want_img, query, mode, trace)
-    return await _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace, categories, document_ids, initial)
+    return await _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace, categories, document_ids, initial, on_progress=on_progress)
+
 
 # %% #7845c6e8
 @delegates(atree_search)
@@ -321,10 +352,12 @@ class Answer:
     citations:list[Source]=field(default_factory=list)
     reasoning:str=''
     trace:list[dict[str,Any]]=field(default_factory=list)
+    status:str='completed'
 
     def _repr_markdown_(self)->str:
         cites = '\n'.join(f'- `{c.filename}` ({c.locator})' for c in self.citations[:6])
-        return f'{self.text}\n\n**Sources (`mode={self.mode}`):**\n{cites}' if cites else self.text
+        return f'{self.text}\n\n**Sources (`mode={self.mode}`, `status={self.status}`):**\n{cites}' if cites else self.text
+
 
 # %% #10bd6fe3
 async def aask(
@@ -337,20 +370,35 @@ async def aask(
     document_ids:list[str]|None=None, # Optional document ID scope
     max_rounds:int=4, # Maximum navigation rounds
     read_limit:int=6, # Maximum units passed to answer synthesis
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->Answer:
     "Answer `question` vectorlessly in `text` or `vision` mode with verifiable source citations."
     check_mode(mode)
     sr = await atree_search(target, question, llm=llm, mode=mode, categories=categories,
-        document_ids=document_ids, max_rounds=max_rounds, read_limit=read_limit)
+        document_ids=document_ids, max_rounds=max_rounds, read_limit=read_limit, on_progress=on_progress)
     if llm is None:
         summary = '\n\n'.join(f"[{u.get('locator', '')}] {norm_ws(u.get('text') or '')[:300]}" for u in sr.units)
         return Answer(question=question, text=summary or 'No relevant passages found.', mode=mode,
-            citations=sr.citations, reasoning=sr.reasoning, trace=sr.trace)
+            citations=sr.citations, reasoning=sr.reasoning, trace=sr.trace, status=sr.status)
     imgs = [u['image'] for u in sr.units if u.get('image')][:6] if mode == 'vision' else None
     ctx = '\n\n'.join(f"[{u.get('filename', '')} | {u.get('locator', '')}]\n{(u.get('text') or '')[:3000]}" for u in sr.units)
     prompt = f'Answer the question strictly from the provided document evidence. Cite filename and locator.\nQuestion: {question}\n\nEvidence:\n{ctx}'
     ans = await acall_llm(prompt, llm=llm, images=imgs)
-    return Answer(question=question, text=str(ans).strip(), mode=mode, citations=sr.citations, reasoning=sr.reasoning, trace=sr.trace)
+    cites, status = sr.citations, sr.status
+    if isinstance(ans, dict):
+        text = str(ans.get('answer') or ans.get('text') or '').strip()
+        if isinstance(ans.get('sources'), list):
+            kept, _ = verify_sources(ans['sources'], sr.units, mode=mode)
+            umap = {u.get('id'): u for u in sr.units}
+            cites = [Source(document_id=str(s.get('document_id') or umap.get(s.get('unit_id'), {}).get('document_id', '')),
+                filename=str(s.get('filename') or umap.get(s.get('unit_id'), {}).get('filename', '')),
+                locator=str(s.get('locator') or ''), page=s.get('page') or umap.get(s.get('unit_id'), {}).get('page'),
+                unit_id=str(s.get('unit_id') or ''), version_id=str(umap.get(s.get('unit_id'), {}).get('version_id', '')),
+                snippet=str(s.get('quote') or '')[:240]) for s in kept]
+            if not cites and ans['sources']: status = 'uncertain'
+    else: text = str(ans).strip()
+    return Answer(question=question, text=text, mode=mode, citations=cites, reasoning=sr.reasoning, trace=sr.trace, status=status)
+
 
 # %% #e378b932
 @delegates(aask)

@@ -16,23 +16,25 @@ __all__ = ['PageGrouping', 'PageClassification', 'ExtractionResult', 'field_evid
            'PageSection', 'group_page_sections', 'aclassify_pages', 'classify_pages']
 
 # %% #b8c9a477
+import asyncio
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
-from fastcore.aio import run_sync
+from fastcore.aio import maybe_await, run_sync
 from fastcore.basics import patch
 from fastcore.foundation import L
 from fastcore.meta import delegates
 from .core import Doc, Mode, Page, Quote, Source, check_mode, norm_ws
-from .read import aread_doc
-from .llm import acall_llm, schema_description
+from .read import aread_doc, is_blank_image, render_page_image
+from .llm import acall_llm, amap_llm, schema_description
 from .tree import DocTree, abuild_tree
 from .ground import FieldEvidence, FieldKind, aextract_grounded, check_field_kind, pdf_word_boxes, verify_field_evidence
+
 
 # %% #2e08fd5d
 @dataclass
 class ExtractionResult:
-    "Typed extraction result paired with mode, page sources, and verified quotes."
+    "Typed extraction result paired with mode, page sources, verified quotes, and status."
     data:Any
     mode:Mode='text'
     sources:list[Source]=field(default_factory=list)
@@ -40,9 +42,11 @@ class ExtractionResult:
     unverified:list[str]=field(default_factory=list)
     pages_used:list[int]=field(default_factory=list)
     evidence:dict[str,list[FieldEvidence]]=field(default_factory=dict)
+    status:str='completed'
 
     def _repr_markdown_(self)->str:
-        return f'**ExtractionResult** (`mode={self.mode}`, pages={self.pages_used}, verified_quotes={len(self.quotes)}):\n\n`{self.data!r}`'
+        return f'**ExtractionResult** (`mode={self.mode}`, `status={self.status}`, pages={self.pages_used}, verified_quotes={len(self.quotes)}):\n\n`{self.data!r}`'
+
 
 # %% #c66db184
 def field_evidence_schema(
@@ -75,8 +79,8 @@ async def _select_pages(doc:Doc, schema:Any, *, llm:str|Callable, mode:Mode, tre
         nums = [int(x) for x in (res.get('pages') or []) if str(x).isdigit()][:max_pages]
     except Exception: nums = []
     pmap = {p.number: p for p in doc.pages}
-    selected = [pmap[n] for n in nums if n in pmap]
-    return selected or list(doc.pages[:max_pages])
+    return [pmap[n] for n in dict.fromkeys(nums) if n in pmap]
+
 
 # %% #12512898
 def _split_text(text:str, max_chars:int, overlap:int)->list[str]:
@@ -105,45 +109,89 @@ def _chunk_pages(pages:list[Page], max_chars:int, overlap:int)->list:
     return batches + ([cur] if cur else [])
 
 # %% #0250d0f3
-def _extraction_prompt(pages, schema, known, instructions, field_kinds=None):
+def _extraction_prompt(pages, schema, known, instructions, field_kinds=None, table_ctx=''):
     ctx = '\n\n'.join(f'--- {p.locator} ---\n{p.text}' for p in pages if p.text.strip())
     known_txt = f'\nKnown values (keep unless contradicted by evidence): {known}' if known else ''
     extra = f'\nInstructions: {instructions}' if instructions else ''
     fk_txt = f'\nField provenance kinds (extracted=verbatim quote, classified=rationale+evidence, generated=citations): {field_kinds}' if field_kinds else ''
-    prompt = f'Extract fields matching the schema strictly from the document.{extra}{known_txt}{fk_txt}\n\nSchema:\n{schema_description(schema)}'
+    tbl_txt = f'\nContinuing table context (header / last open row): {table_ctx}' if table_ctx else ''
+    prompt = f'Extract fields matching the schema strictly from the document.{extra}{known_txt}{fk_txt}{tbl_txt}\n\nSchema:\n{schema_description(schema)}'
     if ctx: prompt += f'\n\nDocument content:\n{ctx}'
     return prompt
+
 
 # %% #75deab32
 def _is_filled(v:Any)->bool:
     if isinstance(v, dict) and 'value' in v: v = v['value']
     return v is not None and v not in ([], {}) and (not isinstance(v, str) or bool(v.strip()))
 
-def _merge_extracted(prev:Any, cur:Any)->Any:
+def _row_dedup_key(item:Any, row_key:str|None):
+    if not isinstance(item, dict): return None
+    if row_key and item.get(row_key) not in (None, ''): return ('k', str(item[row_key]))
+    src, q = item.get('unit_id') or item.get('locator') or (item.get('reference') or {}).get('page_number'), item.get('quote') or item.get('source_quote')
+    return ('src', str(src), norm_ws(str(q))) if src and q else None
+
+def _merge_lists(prev:list, cur:list, row_key:str|None=None)->list:
+    seen = {k for x in prev if (k := _row_dedup_key(x, row_key)) is not None}
+    return list(prev) + [it for it in cur if (k := _row_dedup_key(it, row_key)) is None or (k not in seen and not seen.add(k))]
+
+
+# %% #74b04dfb
+def _merge_extracted(prev:Any, cur:Any, *, row_key:str|None=None)->Any:
     if prev is None: return cur
+    if isinstance(prev, list) and isinstance(cur, list): return _merge_lists(prev, cur, row_key=row_key)
     if isinstance(prev, dict) and isinstance(cur, dict):
-        return {**prev, **{k: _merge_extracted(prev[k], v) if isinstance(prev.get(k), dict) and isinstance(v, dict) else v
-            for k, v in cur.items() if _is_filled(v) or k not in prev}}
+        merged = dict(prev)
+        for k, v in cur.items():
+            if not _is_filled(v) and k in prev: continue
+            merged[k] = (_merge_extracted(prev[k], v, row_key=row_key) if isinstance(prev.get(k), dict) and isinstance(v, dict)
+                else _merge_lists(prev[k], v, row_key=row_key) if isinstance(prev.get(k), list) and isinstance(v, list) else v)
+        return merged
     if is_dataclass(prev) and is_dataclass(cur) and type(prev) is type(cur):
         keep = {f.name: getattr(prev, f.name) for f in fields(cur) if not _is_filled(getattr(cur, f.name)) and _is_filled(getattr(prev, f.name))}
         return replace(cur, **keep) if keep else cur
     return cur
 
+# %% #cd853f0b
+def _collect_nested_evidence(obj:Any, ev_units:list, kinds:dict, mode:Mode, revision_id:str, prefix:str='')->dict:
+    out = {}
+    if isinstance(obj, dict):
+        avail = set(obj)
+        for k, v in obj.items():
+            path = f'{prefix}/{k}' if prefix else k
+            if (fk := kinds.get(path) or kinds.get(k)):
+                out[path] = verify_field_evidence(v, ev_units, field_kind=fk, viewed_units=ev_units if mode == 'vision' else None,
+                    available_fields=avail, revision_id=revision_id)
+            if isinstance(v, (dict, list)) and not (isinstance(v, dict) and 'value' in v and k in kinds):
+                out.update(_collect_nested_evidence(v, ev_units, kinds, mode, revision_id, f'{prefix}/{k}'))
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            if isinstance(item, (dict, list)): out.update(_collect_nested_evidence(item, ev_units, kinds, mode, revision_id, f'{prefix}/{i}'))
+    return out
+
 # %% #26f0796c
-async def _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds):
-    data, cur_known, seen_q, unv_all = None, known, {}, []
-    for batch in batches:
+def _table_tail_context(batch:list[Page])->str:
+    lines = [ln.strip() for p in batch for ln in (p.text or '').splitlines() if '|' in ln or '\t' in ln]
+    return f'header={lines[0][:200]} | last_row={lines[-1][:200]}' if lines else ''
+
+
+# %% #6dec9246
+async def _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds,
+    *, row_key:str|None=None, on_progress:Callable|None=None):
+    data, cur_known, seen_q, unv_all, tbl_ctx = None, known, {}, [], ''
+    for idx, batch in enumerate(batches, 1):
         imgs = [img_map[n] for n in dict.fromkeys(p.number for p in batch) if n in img_map] or None if mode == 'vision' else None
-        prompt = _extraction_prompt(batch, schema, cur_known, instructions, kinds or None)
+        prompt = _extraction_prompt(batch, schema, cur_known, instructions, kinds or None, table_ctx=tbl_ctx)
         if grounded:
             gr = await aextract_grounded(units, prompt, llm=llm, schema=schema, mode=mode, images=imgs)
             b_data, b_quotes, b_unv = gr.data, gr.quotes, gr.unverified
         else: b_data, b_quotes, b_unv = await acall_llm(prompt, llm=llm, schema=schema, images=imgs), [], []
-        data = _merge_extracted(data, b_data)
+        data, tbl_ctx = _merge_extracted(data, b_data, row_key=row_key), _table_tail_context(batch)
         for q in b_quotes: seen_q.setdefault((q.locator, q.start, q.end, q.quote), q)
         unv_all.extend(u for u in b_unv if u not in unv_all)
         if len(batches) > 1:
             cur_known = data if isinstance(data, dict) else asdict(data) if is_dataclass(data) else (data.model_dump() if hasattr(data, 'model_dump') else cur_known)
+        if on_progress is not None: await maybe_await(on_progress('extract', idx, len(batches)))
     quotes = list(seen_q.values())
     return data, quotes, [u for u in unv_all if u not in {q.quote for q in quotes}]
 
@@ -169,6 +217,27 @@ def _pages_and_units_from_selection(d, selected, mode, document_ids):
     return pages, units
 
 # %% #85ccbccd
+async def _resolve_extract_inputs(d, schema, llm, mode, tree, units, document_ids, max_pages):
+    if units is not None:
+        pages, ev_units = _pages_and_units_from_selection(d, units, mode, document_ids)
+        img_map = ({p.number: p.image for p in pages if p.image is not None}
+            or (d.page_images([u['page'] for u in ev_units if isinstance(u.get('page'), int)]) if d.source_bytes else {})) if mode == 'vision' else {}
+        sources = [Source(document_id=u['document_id'], filename=d.filename, locator=u['locator'], page=u['page'],
+            unit_id=u['id'], version_id=u['version_id'], snippet=norm_ws(u['text'])[:200]) for u in ev_units]
+        return pages, ev_units, img_map, sources, [u['page'] for u in ev_units if isinstance(u.get('page'), int)]
+    pages = await _select_pages(d, schema, llm=llm, mode=mode, tree=tree, max_pages=max_pages)
+    if not pages: return [], [], {}, [], []
+    img_map = d.page_images([p.number for p in pages]) if mode == 'vision' else {}
+    word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
+    uid_by_page = {u.page: u.id for u in d.to_units() if u.page is not None}
+    ev_units = [dict(id=uid_by_page.get(p.number, f'{d.id}:p{p.number}'), page=p.number, locator=p.locator, text=p.text,
+        image=p.image, words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
+    sources = [Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
+        unit_id=uid_by_page.get(p.number, f'{d.id}:p{p.number}'), version_id=d.version_id, snippet=norm_ws(p.text)[:200]) for p in pages]
+    return pages, ev_units, img_map, sources, [p.number for p in pages]
+
+
+# %% #2515cb72
 async def aextract(
     doc:Doc|str|Path|bytes, # Document to extract from
     schema:Any, # Target `@dataclass`, Pydantic model, callable, or JSON schema dict
@@ -185,36 +254,24 @@ async def aextract(
     overlap:int=400, # Character overlap between adjacent chunks of a long page
     instructions:str='', # Optional domain instructions
     field_kinds:dict[str,FieldKind]|None=None, # Optional `{field_name: field_kind}` provenance verification map
+    row_key:str|None=None, # Optional domain key field for deduplicating repeated table rows across batches
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->ExtractionResult:
     "Extract `schema` from `doc` in `text` or `vision` mode, accepting pre-selected `asearch_units` hits."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if units is not None and not units:
-        return ExtractionResult(data=None, mode=mode, sources=[], quotes=[], unverified=[], pages_used=[], evidence={})
+        return ExtractionResult(data=None, mode=mode, sources=[], quotes=[], unverified=[], pages_used=[], evidence={}, status='empty_selection')
     kinds = {k: check_field_kind(v) for k, v in (field_kinds or {}).items()}
-    if units is not None:
-        pages, ev_units = _pages_and_units_from_selection(d, units, mode, document_ids)
-        img_map = {p.number: p.image for p in pages if p.image is not None} if mode == 'vision' else {}
-        if mode == 'vision' and not img_map and d.source_bytes:
-            img_map = d.page_images([u['page'] for u in ev_units if isinstance(u.get('page'), int)])
-        sources = [Source(document_id=u['document_id'], filename=d.filename, locator=u['locator'],
-            page=u['page'], unit_id=u['id'], version_id=u['version_id'], snippet=norm_ws(u['text'])[:200]) for u in ev_units]
-        pages_used = [u['page'] for u in ev_units if isinstance(u.get('page'), int)]
-    else:
-        pages = await _select_pages(d, schema, llm=llm, mode=mode, tree=tree, max_pages=max_pages)
-        img_map = d.page_images([p.number for p in pages]) if mode == 'vision' else {}
-        word_boxes = pdf_word_boxes(d.source_bytes, [p.number for p in pages]) if d.source_bytes else {}
-        ev_units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image,
-            words=word_boxes.get(p.number), document_id=d.id, version_id=d.version_id) for p in pages]
-        sources, pages_used = ([Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
-            unit_id=f'p{p.number}', version_id=d.version_id, snippet=norm_ws(p.text)[:200]) for p in pages], [p.number for p in pages])
+    pages, ev_units, img_map, sources, pages_used = await _resolve_extract_inputs(d, schema, llm, mode, tree, units, document_ids, max_pages)
+    if not pages:
+        return ExtractionResult(data=None, mode=mode, sources=[], quotes=[], unverified=[], pages_used=[], evidence={}, status='no_pages_selected')
     batches = _chunk_pages(pages, max_chars, overlap)
-    data, quotes, unverified = await _extract_batches(batches, ev_units, img_map, schema, llm, mode, known, grounded, instructions, kinds)
-    ev = ({k: verify_field_evidence(data[k], ev_units, field_kind=fk, viewed_units=ev_units if mode == 'vision' else None,
-        available_fields=set(data), revision_id=d.version_id) for k, fk in kinds.items() if k in data}
-        if kinds and isinstance(data, dict) else {})
+    data, quotes, unverified = await _extract_batches(batches, ev_units, img_map, schema, llm, mode, known, grounded, instructions, kinds,
+        row_key=row_key, on_progress=on_progress)
+    ev = _collect_nested_evidence(data, ev_units, kinds, mode, d.version_id) if (kinds and isinstance(data, (dict, list))) else {}
     return ExtractionResult(data=data, mode=mode, sources=sources, quotes=quotes, unverified=unverified,
-        pages_used=pages_used, evidence=ev)
+        pages_used=pages_used, evidence=ev, status='unverified' if unverified else 'completed')
 
 # %% #bb4965cd
 @delegates(aextract)
@@ -228,26 +285,22 @@ def extract(doc:Doc|str|Path|bytes, schema:Any, **kwargs)->ExtractionResult:
 def extract(self:Doc, schema:Any, **kwargs)->ExtractionResult: return extract(self, schema, **kwargs)
 
 # %% #9b0bbeb3
-async def visual_fields(doc:Doc, schema, *, llm:Callable)->dict:
-    "Extract fields directly from image-only pages, preserving native pages and page numbers."
-    import asyncio, io
-    from PIL import Image
-    from dataclasses import replace
-    from docai.read import render_page_image
-    result = {}
-    for page in doc.pages:
-        if page.text.strip() or page.status=='empty': continue
+async def visual_fields(doc:Doc, schema, *, llm:Callable, concurrency:int=4)->dict:
+    "Extract fields concurrently from image-only pages, preserving native pages and page numbers."
+    targets = [p for p in doc.pages if not p.text.strip() and p.status != 'empty']
+    async def _one(page:Page):
         image = page.image
         if not image:
-            rendered = await asyncio.to_thread(render_page_image,doc.source_bytes,doc.mime_type,page.number)
+            rendered = await asyncio.to_thread(render_page_image, doc.source_bytes, doc.mime_type, page.number)
             if not rendered: raise ValueError('Page image unavailable')
             image = rendered[0]
-        with Image.open(io.BytesIO(image)) as im:
-            if im.convert('L').getextrema()==(255,255): continue
-        single = replace(doc,pages=L([replace(page,image=image)]),source_bytes=None)
-        extraction = await aextract(single,schema,llm=llm,mode='vision',grounded=False)
-        result[page.number] = extraction.data
-    return result
+        if is_blank_image(image): return None
+        single = replace(doc, pages=L([replace(page, image=image)]), source_bytes=None)
+        extraction = await aextract(single, schema, llm=llm, mode='vision', grounded=False)
+        return page.number, extraction.data
+    rows = await amap_llm(_one, targets, concurrency=concurrency)
+    return {pnum: val for row in rows if row is not None for pnum, val in (row,)}
+
 
 # %% #b3ae4718
 @dataclass
@@ -274,6 +327,7 @@ async def aclassify(
     mode:Mode='text', # `"text"` or `"vision"` classification
     sample_pages:int=3, # Opening pages inspected
     max_options:int=30, # Chunk larger label lists into subsets before reconciliation
+    concurrency:int=4, # Maximum concurrent label-subset calls
 )->Classification:
     "Classify `doc` into one of `labels` with rationale and multi-quote evidence, scaling past `max_options` labels."
     check_mode(mode)
@@ -283,18 +337,20 @@ async def aclassify(
     body = '\n\n'.join(f'[{p.locator}]\n{p.text[:1800]}' for p in pages if p.text.strip())
     if len(opts) <= max(1, max_options): res = await acall_llm(_classify_prompt(opts, body), llm=llm, schema=dict, images=imgs)
     else:
-        cands, seen_ev = [], []
-        for i in range(0, len(opts), max_options):
-            sr = await acall_llm(_classify_prompt(opts[i:i + max_options], body, subset=True), llm=llm, schema=dict, images=imgs)
-            if (lbl := str(sr.get('label') or '').strip()) in opts and lbl not in cands: cands.append(lbl)
-            if isinstance(sr.get('evidence'), list): seen_ev.extend(sr['evidence'])
+        chunks = [opts[i:i + max_options] for i in range(0, len(opts), max_options)]
+        srs = await amap_llm(lambda ch: acall_llm(_classify_prompt(ch, body, subset=True), llm=llm, schema=dict, images=imgs), chunks, concurrency=concurrency)
+        cands = list(dict.fromkeys(lbl for sr in srs if (lbl := str(sr.get('label') or '').strip()) in opts))
+        seen_ev = [e for sr in srs if isinstance(sr.get('evidence'), list) for e in sr['evidence']]
         res = await acall_llm(_classify_prompt(cands or opts[:max_options], body), llm=llm, schema=dict, images=imgs)
         if not res.get('evidence') and seen_ev: res = dict(res, evidence=seen_ev)
-    units = [dict(id=f'p{p.number}', page=p.number, locator=p.locator, text=p.text, image=p.image, document_id=d.id, version_id=d.version_id) for p in pages]
+    uid_by_page = {u.page: u.id for u in d.to_units() if u.page is not None}
+    units = [dict(id=uid_by_page.get(p.number, f'{d.id}:p{p.number}'), page=p.number, locator=p.locator,
+        text=p.text, image=p.image, document_id=d.id, version_id=d.version_id) for p in pages]
     ev = (verify_field_evidence(res, units, field_kind='classified', viewed_units=units if mode == 'vision' else None,
         revision_id=d.version_id) if any(res.get(k) for k in ('evidence', 'quotes', 'quote')) else [])
     return Classification(label=str(res.get('label') or 'unknown'), confidence=float(res.get('confidence') or 0.0),
         reasoning=str(res.get('reasoning') or res.get('rationale') or ''), mode=mode, evidence=ev)
+
 
 # %% #6109e1a0
 @delegates(aclassify)
@@ -323,11 +379,33 @@ def _split_pages(d, splits):
     return out or L([d])
 
 # %% #d64dd368
+def _iter_page_windows(pages:list[Page], batch_size:int, overlap:int=1)->list:
+    step, ov = max(1, int(batch_size)), max(0, int(overlap))
+    return [(list(pages[max(0, s - ov):s]), list(pages[s:s + step])) for s in range(0, len(pages), step)]
+
 def _split_window_prompt(win, targets, ctx_nums):
     previews = '\n'.join(f'Page {p.number}{" (context)" if p.number in ctx_nums else ""}: {norm_ws(p.text)[:400]}' for p in win)
     scope = f' Only report start pages within {[p.number for p in targets]}.' if ctx_nums else ''
     return (f'Identify 1-based page numbers where each distinct document starts in this bundle. Separate two distinct documents even when they share the same type (e.g. two invoices with different invoice numbers). Keep attachments with their parent document when they belong to it. Set "uncertain": true for ambiguous boundaries.{scope}\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "...", "doc_type": "...", "identifier": "...", "uncertain": false}}]}}\n\n{previews}')
 
+
+# %% #61f529c6
+async def _recheck_uncertain_splits(d, by_page, llm, mode, concurrency):
+    by_num = {p.number: p for p in d.pages}
+    uncertain = [pn for pn, s in by_page.items() if s.get('uncertain') and pn in by_num]
+    if not uncertain: return
+    async def _recheck(pn:int):
+        ctx = [by_num[pn + delta] for delta in (-1, 1) if pn + delta in by_num]
+        win = sorted([*ctx, by_num[pn]], key=lambda p: p.number)
+        imgs = list(d.page_images([p.number for p in win]).values()) if mode == 'vision' else None
+        res = await acall_llm(_split_window_prompt(win, [by_num[pn]], {p.number for p in ctx}), llm=llm, schema=dict, images=imgs)
+        found = [s for s in (res.get('splits') or []) if str(s.get('start_page', '')).isdigit() and int(s['start_page']) == pn]
+        return pn, (dict(found[0], start_page=pn, uncertain=bool(found[0].get('uncertain', False))) if found else None)
+    for pn, upd in await amap_llm(_recheck, uncertain, concurrency=concurrency):
+        if upd is not None: by_page[pn] = upd
+        else: by_page.pop(pn, None)
+
+# %% #6aaa7972
 async def asplit_doc(
     doc:Doc|str|Path|bytes, # Multi-document bundle to split
     *,
@@ -335,22 +413,29 @@ async def asplit_doc(
     mode:Mode='text', # `"text"` or `"vision"` boundary detection
     batch_size:int=12, # Target pages inspected per LLM call
     overlap:int=1, # Leading context pages carried from the previous batch
+    concurrency:int=4, # Maximum concurrent batch calls
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->L:
     "Split a multi-document bundle into separate `Doc` objects with `doc_type`, `identifier`, and `uncertain` metadata."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if d.n_pages <= 1: return L([d])
-    step, ov, by_page = max(1, int(batch_size)), max(0, int(overlap)), {}
-    for start in range(0, len(d.pages), step):
-        ctx, targets = list(d.pages[max(0, start - ov):start]), list(d.pages[start:start + step])
-        win = [*ctx, *targets]
+    windows, done, by_page = _iter_page_windows(list(d.pages), batch_size, overlap), 0, {}
+    async def _run_win(pair):
+        nonlocal done
+        ctx, targets = pair
+        win, allowed = [*ctx, *targets], {p.number for p in targets}
         imgs = list(d.page_images([p.number for p in win]).values()) if mode == 'vision' else None
         res = await acall_llm(_split_window_prompt(win, targets, {p.number for p in ctx}), llm=llm, schema=dict, images=imgs)
-        allowed = {p.number for p in targets}
-        for s in (res.get('splits') or []):
-            if str(s.get('start_page', '')).isdigit() and (pn := int(s['start_page'])) in allowed and pn not in by_page:
-                by_page[pn] = dict(s, start_page=pn, uncertain=bool(s.get('uncertain', False)))
+        done += 1
+        if on_progress: await maybe_await(on_progress('split_doc', done, len(windows)))
+        return [dict(s, start_page=int(s['start_page']), uncertain=bool(s.get('uncertain', False)))
+            for s in (res.get('splits') or []) if str(s.get('start_page', '')).isdigit() and int(s['start_page']) in allowed]
+    for s in (item for rows in await amap_llm(_run_win, windows, concurrency=concurrency) for item in rows):
+        by_page.setdefault(s['start_page'], s)
+    await _recheck_uncertain_splits(d, by_page, llm, mode, concurrency)
     return _split_pages(d, [by_page[k] for k in sorted(by_page)]) if by_page else L([d])
+
 
 # %% #d2f11f46
 @delegates(asplit_doc)
@@ -366,12 +451,16 @@ def split(self:Doc, **kwargs)->L: return split_doc(self, **kwargs)
 # %% #e3cbcc67
 @dataclass
 class PageDecision:
-    "Classification decision for a single page inside a multi-page bundle."
+    "Classification and boundary decision for a single page inside a multi-page bundle."
     page:int
     categories:list[str]=field(default_factory=list)
     certain:bool=True
     continuation:bool=False
     source_page:int|None=None
+    is_doc_start:bool=False
+    doc_type:str=''
+    doc_key:str=''
+    status:str='ok' # `"ok"`, `"no_match"`, `"uncertain"`, `"missing_decision"`, `"read_error"`
 
 @dataclass
 class PageSection:
@@ -382,6 +471,7 @@ class PageSection:
 PageGrouping = tuple[list[PageSection], list[int]]
 PageClassification = tuple[list[PageDecision], list[PageSection], list[int]]
 def _pnum(p)->int: return p['page'] if isinstance(p, dict) else (p.number if hasattr(p, 'number') else int(p))
+
 
 # %% #b04a9415
 def group_page_sections(
@@ -416,8 +506,12 @@ def _parse_page_decision(item, choices):
     cats = item.get('categories')
     if not isinstance(cats, list) or any(not isinstance(v, str) or v not in choices for v in cats): return
     if type(item.get('certain')) is not bool or type(item.get('continuation')) is not bool: return
-    return PageDecision(page=item['page'], categories=list(dict.fromkeys(cats)),
-        certain=item['certain'], continuation=item['continuation'])
+    clean_cats = list(dict.fromkeys(cats))
+    status = 'uncertain' if not item['certain'] else ('no_match' if not clean_cats and not item['continuation'] else 'ok')
+    return PageDecision(page=item['page'], categories=clean_cats, certain=item['certain'], continuation=item['continuation'],
+        is_doc_start=bool(item.get('is_doc_start', False)), doc_type=str(item.get('doc_type') or ''),
+        doc_key=str(item.get('doc_key') or ''), status=status)
+
 
 # %% #9328b1e2
 def _parse_page_decisions(raw:Any, targets:list[Page], choices:set[str])->dict[int,PageDecision]:
@@ -457,7 +551,7 @@ async def _reconcile_decisions(targets, choices, groups, max_options, req):
 
 # %% #83f56d67
 async def _classify_batch(targets:list[Page], context:list[Page], descriptions:dict[str,str], *, llm, mode:Mode,
-    max_options:int=30, system_prompt:str='', description:str='', dpi:int=150, max_dim:int=1568, doc:Doc|None=None)->list[PageDecision]:
+    max_options:int=30, system_prompt:str='', description:str='', dpi:int=150, max_dim:int=1568, doc:Doc|None=None, concurrency:int=4)->list[PageDecision]:
     choices = list(descriptions)
     inputs = {p.number: p for p in (*context, *targets)}
     imgs = None
@@ -475,11 +569,28 @@ Allowed labels: { {k: descriptions[k] for k in offered} }
         raw = await acall_llm(prompt, llm=llm, schema=dict, images=imgs)
         return _parse_page_decisions(raw, sub_targets, set(offered))
 
-    if len(choices) <= max_options: return list((await _req(targets, choices)).values())
-    groups = [await _req(targets, choices[i:i + max_options], subset=True) for i in range(0, len(choices), max_options)]
-    return await _reconcile_decisions(targets, choices, groups, max_options, _req)
+    if len(choices) <= max_options:
+        got = await _req(targets, choices)
+        return [got.get(p.number) or PageDecision(page=p.number, certain=False, status='missing_decision') for p in targets]
+    opt_chunks = [choices[i:i + max_options] for i in range(0, len(choices), max_options)]
+    groups = await amap_llm(lambda ch: _req(targets, ch, subset=True), opt_chunks, concurrency=concurrency)
+    return await _reconcile_decisions(targets, choices, list(groups), max_options, _req)
+
 
 # %% #8a8b4637
+async def _retry_uncertain_pages(d, decisions, uncertain, descriptions, *, llm, mode, max_options, system_prompt, description, dpi, max_dim, concurrency):
+    if not uncertain: return decisions
+    by_num = {p.number: p for p in d.pages}
+    async def _retry(num:int):
+        ctx = [by_num[num + delta] for delta in (-1, 1) if num + delta in by_num]
+        try: return num, await _classify_batch([by_num[num]], ctx, descriptions, llm=llm, mode=mode,
+            max_options=max_options, system_prompt=system_prompt, description=description, dpi=dpi, max_dim=max_dim, doc=d, concurrency=concurrency)
+        except Exception: return num, [PageDecision(page=num, certain=False, status='read_error')]
+    repls = dict(await amap_llm(_retry, uncertain, concurrency=concurrency))
+    return [item for item in decisions if item.page not in repls] + [x for rows in repls.values() for x in rows]
+
+
+# %% #31164fe1
 async def aclassify_pages(
     doc:Doc|str|Path|bytes, # Document to route page by page
     labels:list[str]|dict[str,str], # Candidate category names or `{label: description}` mapping
@@ -492,28 +603,28 @@ async def aclassify_pages(
     description:str='', # Optional label-set description
     dpi:int=150, # Rasterization DPI for vision mode
     max_dim:int=1568, # Image cap for vision mode
+    concurrency:int=4, # Maximum concurrent batch and retry calls
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->PageClassification:
-    "Classify pages in batches with neighbor retries and group contiguous sections in `text` or `vision` mode."
+    "Classify pages concurrently in batches with neighbor retries and group contiguous sections in `text` or `vision` mode."
     check_mode(mode)
     d = doc if isinstance(doc, Doc) else await aread_doc(doc, mode=mode, dpi=dpi, max_dim=max_dim)
     if not d.pages: return [], [], []
     descriptions = dict(labels) if isinstance(labels, dict) else dict.fromkeys(labels, '')
-    by_num = {p.number: p for p in d.pages}
-    decisions = []
-    for start in range(0, len(d.pages), max(1, batch_size)):
-        batch = list(d.pages[start:start + max(1, batch_size)])
-        prev = by_num.get(batch[0].number - 1)
-        decisions.extend(await _classify_batch(batch, [prev] if prev else [], descriptions, llm=llm, mode=mode,
-            max_options=max_options, system_prompt=system_prompt, description=description, dpi=dpi, max_dim=max_dim, doc=d))
-    _, uncertain = group_page_sections(list(d.pages), decisions)
-    for num in uncertain:
-        ctx = [by_num[num + delta] for delta in (-1, 1) if num + delta in by_num]
-        repl = await _classify_batch([by_num[num]], ctx, descriptions, llm=llm, mode=mode,
-            max_options=max_options, system_prompt=system_prompt, description=description, dpi=dpi, max_dim=max_dim, doc=d)
-        decisions = [item for item in decisions if item.page != num] + repl
-    decisions.sort(key=lambda x: x.page)
-    sections, remaining_uncertain = group_page_sections(list(d.pages), decisions)
-    return decisions, sections, remaining_uncertain
+    windows, done = _iter_page_windows(list(d.pages), batch_size, overlap=1), 0
+    kw = dict(llm=llm, mode=mode, max_options=max_options, system_prompt=system_prompt,
+        description=description, dpi=dpi, max_dim=max_dim, concurrency=concurrency)
+    async def _run_batch(pair):
+        nonlocal done
+        try: res = await _classify_batch(pair[1], pair[0], descriptions, doc=d, **kw)
+        except Exception: res = [PageDecision(page=p.number, certain=False, status='read_error') for p in pair[1]]
+        done += 1
+        if on_progress: await maybe_await(on_progress('classify_pages', done, len(windows)))
+        return res
+    decisions = [dec for rows in await amap_llm(_run_batch, windows, concurrency=concurrency) for dec in rows]
+    decisions = sorted(await _retry_uncertain_pages(d, decisions, group_page_sections(list(d.pages), decisions)[1], descriptions, **kw), key=lambda x: x.page)
+    return (decisions, *group_page_sections(list(d.pages), decisions))
+
 
 # %% #7a7c1973
 @delegates(aclassify_pages)

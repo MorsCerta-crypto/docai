@@ -22,17 +22,18 @@ import json, re, uuid
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from typing import Any, Callable
-from fastcore.aio import run_sync
+from fastcore.aio import maybe_await, run_sync
 from fastcore.foundation import L
 from fastcore.meta import delegates
 from .core import Doc, Mode, check_mode, norm_ws
-from .llm import acall_llm
+from .llm import acall_llm, amap_llm
 from .tree import DocIndex, DocTree, IndexStore
 from .search import asearch_units, atree_search
-from .ground import locate_quote
+from .ground import verify_sources
 from .office import render_xlsx
 
 _Record = dict[str, Any]
+
 
 # %% #f56aaa9b
 _CHECKLIST_TEMPLATES = (
@@ -107,18 +108,16 @@ def validate_finding(
     finding:ChecklistFinding, # Finding to check
     units:list[dict], # Read original units
 )->ChecklistFinding:
-    "Verify finding outcome vocabulary and source quotes against read `units`."
+    "Verify finding outcome vocabulary and source citations against read `units` in both `text` and `vision` mode."
     if finding.outcome not in VALID_OUTCOMES: finding.outcome = 'unclear'
-    if finding.mode == 'text' and finding.sources and units:
-        kept = []
-        for s in finding.sources:
-            q = str(s.get('quote') or '').strip()
-            if not q or locate_quote(units, q, locator=str(s.get('locator') or '')) is not None: kept.append(s)
+    if finding.sources and units:
+        kept, _ = verify_sources(finding.sources, units, mode=finding.mode)
         if not kept and finding.outcome in ('observation', 'conflict'):
             finding.outcome = 'unclear'
             finding.uncertainties = (finding.uncertainties + ' Source quotes could not be verified.').strip()
         finding.sources = kept
     return finding
+
 
 # %% #f38a1726
 def _review_prompt(q, sr, context, precedence_rules):
@@ -187,17 +186,23 @@ async def arun_checklist(
     done_ids:set[str]|None=None, # Optional question IDs already completed (for resume)
     context:dict|None=None, # Optional project/review context
     precedence_rules:list|None=None, # Optional confirmed precedence rules for conflicts
+    concurrency:int=4, # Maximum concurrent checklist questions
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->L:
-    "Run a list of checklist questions in `text` or `vision` mode, skipping `done_ids` on resume."
+    "Run a list of checklist questions concurrently in `text` or `vision` mode, skipping `done_ids` on resume."
     check_mode(mode)
     skip = set(done_ids or ())
-    out = L()
-    for q in questions:
-        qid = q.id if isinstance(q, ChecklistQuestion) else q['id']
-        if qid in skip: continue
-        out.append(await arun_question(target, q, llm=llm, mode=mode, budget=budget,
-            context=context, precedence_rules=precedence_rules))
-    return out
+    todo = [q for q in questions if (q.id if isinstance(q, ChecklistQuestion) else q['id']) not in skip]
+    done, total = 0, len(todo)
+    async def _one(q):
+        nonlocal done
+        res = await arun_question(target, q, llm=llm, mode=mode, budget=budget,
+            context=context, precedence_rules=precedence_rules)
+        done += 1
+        if on_progress is not None: await maybe_await(on_progress('checklist', done, total))
+        return res
+    return await amap_llm(_one, todo, concurrency=concurrency)
+
 
 # %% #f0a368bd
 @delegates(arun_checklist)
@@ -222,6 +227,7 @@ async def astructure_checklist(
     *,
     llm:str|Callable|None=None, # Optional LLM callable or `fastllm` model name
     chunk_size:int=12000, # Maximum characters per LLM structuring chunk
+    concurrency:int=4, # Maximum concurrent chunk structuring calls
 )->L:
     "Convert raw customer checklist text into structured `ChecklistQuestion` items."
     text = str(raw_text or '').strip()
@@ -229,19 +235,22 @@ async def astructure_checklist(
     if llm is None:
         return L(ChecklistQuestion(id=f'q-{i+1}', instruction=ln)
             for i, ln in enumerate(s.strip(' -•*\t') for s in text.splitlines() if s.strip()) if ln)
-    out = L()
-    for off in range(0, len(text), chunk_size):
+    chunks = [text[off:off+chunk_size] for off in range(0, len(text), chunk_size)]
+    async def _one(chunk:str):
         prompt = f'''Structure ONLY these customer review questions as JSON {{"questions": [{{"instruction": "...", "priority": "high|normal|low", "criteria": "..."}}]}}. Do not invent generic checks.
 
-{text[off:off+chunk_size]}'''
+{chunk}'''
         res = await acall_llm(prompt, llm=llm, schema=dict)
-        items = res.get('questions', res) if isinstance(res, dict) else res
+        return res.get('questions', res) if isinstance(res, dict) else res
+    out = L()
+    for items in await amap_llm(_one, chunks, concurrency=concurrency):
         for item in items or []:
             if (inst := str((item or {}).get('instruction') or '').strip()):
                 out.append(ChecklistQuestion(id=uuid.uuid4().hex[:12], instruction=inst,
                     priority=str(item.get('priority') or 'normal'), criteria=str(item.get('criteria') or '')))
     if not out: raise ValueError('No checklist questions detected.')
     return out
+
 
 # %% #f8559cf8
 _REV_RE = re.compile(r'(?i)(?:^|[^a-z0-9]|_)(?:(?:rev(?:ision)?|index|stand)\.?\s*[:\-_]?\s*([A-Z0-9]+(?:\.[0-9]+)*)|v\.?\s*[:\-_]?\s*(\d+(?:\.[0-9]+)*))')
@@ -309,12 +318,20 @@ async def aextract_register(
     target:Doc|DocTree|DocIndex|IndexStore, # Document or multi-document index
     *,
     document_id:str|None=None, # Optional explicit register document ID
+    llm:str|Callable|None=None, # Optional LLM fallback for unstructured registers
 )->L:
     "Search a document package for document register units and parse them into `RegisterEntry` items."
     units = await asearch_units(target, '', categories=None if document_id else ['document_register'],
         document_id=document_id, limit=200)
     if not units and not document_id: units = await asearch_units(target, 'verzeichnis anlage register', limit=80)
-    return parse_register_rows(units)
+    entries = parse_register_rows(units)
+    if entries or llm is None or not units: return entries
+    ctx = '\n\n'.join(f"[{u.get('locator', '')}]\n{(u.get('text') or '')[:2000]}" for u in units[:12])
+    prompt = f'Extract all listed documents from this register as JSON {{"entries": [{{"listed_ref": "...", "listed_title": "...", "listed_revision": ""}}]}}.\n\n{ctx[:16000]}'
+    res = await acall_llm(prompt, llm=llm, schema=dict)
+    return L(RegisterEntry(str(e.get('listed_ref') or '')[:200], str(e.get('listed_title') or e.get('listed_ref') or '')[:300],
+        str(e.get('listed_revision') or '')[:60], units[0].get('id')) for e in (res.get('entries') or []) if isinstance(e, dict) and (e.get('listed_ref') or e.get('listed_title')))
+
 
 # %% #47fa5e1e
 def reconcile_register(
@@ -375,18 +392,28 @@ def extract_precedence_from_text(
 # %% #d3467622
 async def aextract_precedence(
     target:Doc|DocTree|DocIndex|IndexStore, # Document or multi-document index
+    *,
+    llm:str|Callable|None=None, # Optional LLM fallback for prose precedence clauses
 )->L:
     "Search a document package for precedence clauses and extract draft `PrecedenceRule` items."
     units = await asearch_units(target, 'rangfolge vorrang priority precedence sub-clause', limit=30)
     seen, out = set(), L()
+    matched_units = []
     for u in units:
         if not _PRECEDENCE_RE.search(str(u.get('text') or '')): continue
+        matched_units.append(u)
         for r in extract_precedence_from_text(u.get('text') or '', document_id=u.get('document_id')):
             key = (r.rank_order, r.label.casefold())
             if key not in seen:
                 seen.add(key)
                 out.append(r)
-    return out
+    if out or llm is None or not matched_units: return out
+    ctx = '\n\n'.join(f"[{u.get('locator', '')}]\n{(u.get('text') or '')[:2000]}" for u in matched_units[:8])
+    prompt = f'Extract contract document precedence rules in priority order as JSON {{"rules": [{{"rank_order": 1, "label": "...", "source_quote": "..."}}]}}.\n\n{ctx[:16000]}'
+    res = await acall_llm(prompt, llm=llm, schema=dict)
+    return L(PrecedenceRule(int(r.get('rank_order') or i), str(r.get('label') or '')[:160], matched_units[0].get('document_id'),
+        source_quote=str(r.get('source_quote') or '')[:200]) for i, r in enumerate(res.get('rules') or [], 1) if isinstance(r, dict) and str(r.get('label') or '').strip())
+
 
 # %% #e3b88a34
 @dataclass

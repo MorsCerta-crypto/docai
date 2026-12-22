@@ -8,12 +8,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/index.md"""
 __all__ = ['MemoryIndexStore', 'IndexStore', 'wants_page_image', 'DocIndex']
 
 # %% #795ecd96
-import re
+import asyncio, re
 from typing import Callable, Protocol, runtime_checkable
 from fastcore.basics import patch
 from fastcore.foundation import L
 from .core import Source, TreeNode, Unit, norm_ws, stable_id
 from .read import aload_page_image
+
 
 # %% #8ee67ced
 class MemoryIndexStore:
@@ -84,28 +85,31 @@ def wants_page_image(
     return not str(get('text') or '').strip()
 
 # %% #b584ae8f
-@patch
-async def read(self:MemoryIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool|str=False)->list[dict]:
+def _expand_unit_ids(store, unit_ids, context):
     ids = {}
     for uid in unit_ids or []:
-        u = self._umap.get(uid)
-        if not u: continue
-        seq = [x for x in self._by_doc.get(u.document_id, []) if x.version_id == u.version_id] if context > 0 else [u]
+        if not (u := store._umap.get(uid)): continue
+        seq = [x for x in store._by_doc.get(u.document_id, []) if x.version_id == u.version_id] if context > 0 else [u]
         pos = next((i for i, x in enumerate(seq) if x.id == uid), 0)
         win = seq[max(0, pos - context):min(len(seq), pos + context + 1)] if context > 0 else [u]
         ids.update(dict.fromkeys(x.id for x in win))
-    out = []
-    for uid in ids:
+    return ids
+
+
+# %% #1e923053
+@patch
+async def read(self:MemoryIndexStore, unit_ids:list[str], *, offset:int=0, limit:int=12000, context:int=0, include_image:bool|str=False)->list[dict]:
+    rows, img_jobs = [], []
+    for uid in _expand_unit_ids(self, unit_ids, context):
         u = self._umap[uid]
         want = wants_page_image(include_image, u)
-        d = u.to_dict(include_image=want)
-        if want and self.image_loader is not None:
-            d['image'] = await aload_page_image(self.image_loader, u.document_id, u.page, u.version_id)
-        d.update(offset=offset, text=u.text[offset:offset+limit])
+        d = u.to_dict(include_image=want) | dict(offset=offset, text=u.text[offset:offset+limit])
         if offset + limit < len(u.text): d['next_offset'] = offset + limit
-        out.append(d)
-    return out
-
+        if want and self.image_loader is not None: img_jobs.append((d, aload_page_image(self.image_loader, u.document_id, u.page, u.version_id)))
+        rows.append(d)
+    if img_jobs:
+        for (d, _), img in zip(img_jobs, await asyncio.gather(*(c for _, c in img_jobs))): d['image'] = img
+    return rows
 
 # %% #8d05612b
 @patch

@@ -15,7 +15,8 @@ __all__ = ['NamedFile', 'ImageQuality', 'ArchiveLimits', 'ArchiveInspection', 'A
            'strip_html', 'parse_email_bytes', 'extract_msg_fallback', 'expand_container', 'text_quality',
            'prepare_image', 'chunk_image', 'VisionConfig', 'cap_image_bytes', 'prepare_vision_images', 'render_pages',
            'render_page_image', 'clear_page_image_cache', 'render_page_image_cached', 'read_xlsx_doc',
-           'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc', 'aload_page_image', 'aread_doc', 'read_doc']
+           'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc', 'is_blank_image', 'aload_page_image', 'aread_doc',
+           'read_doc']
 
 # %% #216ab18e
 import base64, hashlib, inspect, io, math, mimetypes, re, shutil, stat, subprocess, tempfile, zipfile
@@ -698,13 +699,18 @@ async def _read_with_ocr_fn(data:bytes, fname:str, mime:str, ocr_fn:Callable, *,
         metadata=dict(reader='xberg+ocr_fn', ocr_used=True, ocr_pages=unreadable), source_bytes=data, mime_type=mime)
 
 # %% #dcbca42b
+def is_blank_image(image:bytes)->bool:
+    "Return True when `image` renders as a uniform white page."
+    with Image.open(io.BytesIO(image)) as img: return img.convert('L').getextrema() == (255, 255)
+
 def _update_page_image_status(page, policy):
     if page.text.strip(): return
-    with Image.open(io.BytesIO(page.image)) as image: blank = image.convert('L').getextrema() == (255, 255)
+    blank = is_blank_image(page.image)
     if blank and any((policy.max_width, policy.max_height, policy.max_pixels)): page.metadata['is_blank'], page.status = None, 'unread'
     else:
         page.metadata['is_blank'] = blank
         page.status = 'empty' if blank else 'vision_only'
+
 
 # %% #a9598ac8
 def _cached_page_images(doc, pages, policy):

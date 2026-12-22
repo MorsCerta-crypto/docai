@@ -15,7 +15,7 @@ __all__ = ['OCR_WORD_CONFIDENCE', 'FIELD_KINDS', 'FieldKind', 'find_fuzzy_span',
            'GroundedResult', 'aextract_grounded', 'extract_grounded', 'reconcile_pages', 'VisualPage', 'detail_regions',
            'crop_image_region', 'VisionEvidence', 'normalize_bbox', 'pdf_word_boxes', 'visual_page_words',
            'locate_quote_bbox', 'verify_vision_evidence', 'crop_normalized_bbox', 'check_field_kind', 'FieldEvidence',
-           'verify_field_evidence']
+           'verify_field_evidence', 'verify_sources']
 
 # %% #64468859
 import base64, csv, difflib, io, math, re, shutil, subprocess
@@ -58,6 +58,25 @@ def find_fuzzy_span(
     return (i0 + b.a, i0 + b.a + b.size) if b and b.size > 0 else (best_pos, min(len(h), best_pos + len(n)))
 
 # %% #1d26cfba
+def _norm_ws_with_map(text:str)->tuple:
+    chars, idx_map, in_ws = [], [], False
+    for i, ch in enumerate(str(text or '')):
+        if ch.isspace():
+            if chars and not in_ws:
+                chars.append(' ')
+                idx_map.append(i)
+                in_ws = True
+        else:
+            chars.append(ch)
+            idx_map.append(i)
+            in_ws = False
+    if chars and chars[-1] == ' ':
+        chars.pop()
+        idx_map.pop()
+    return ''.join(chars), idx_map
+
+
+# %% #a2014443
 def verify_quote(
     text:str, # Original source text
     quote:str, # Extracted quote to check
@@ -66,15 +85,17 @@ def verify_quote(
     unit_id:str='', # Optional unit ID attached to match
     min_ratio:float=0.65, # Minimum fuzzy match ratio
 )->Quote|None:
-    "Verify `quote` against `text`, returning a `Quote` or `None`."
-    h, n = norm_ws(text), norm_ws(quote)
+    "Verify `quote` against `text`, returning a `Quote` with original character offsets or `None`."
+    raw = str(text or '')
+    h, idx_map = _norm_ws_with_map(raw)
+    n = norm_ws(quote)
     if not h or not n: return None
-    if n in h:
-        i = h.find(n)
-        return Quote(quote=n, matched=h[i:i+len(n)], start=i, end=i+len(n), locator=locator, unit_id=unit_id, exact=True)
-    span = find_fuzzy_span(h, n, min_ratio=min_ratio)
-    if span is None: return None
-    return Quote(quote=n, matched=h[span[0]:span[1]], start=span[0], end=span[1], locator=locator, unit_id=unit_id, exact=False)
+    if n in h: s_norm, e_norm, exact = (i := h.find(n)), i + len(n), True
+    elif (span := find_fuzzy_span(h, n, min_ratio=min_ratio)) is not None: s_norm, e_norm, exact = span[0], span[1], False
+    else: return None
+    orig_start, orig_end = idx_map[s_norm], (idx_map[e_norm - 1] + 1 if e_norm > s_norm else idx_map[s_norm])
+    return Quote(quote=n, matched=raw[orig_start:orig_end], start=orig_start, end=orig_end,
+        locator=locator, unit_id=unit_id, exact=exact)
 
 # %% #510f49e0
 def _unit_field(u:Any, key:str, default:Any='')->Any: return u.get(key, default) if isinstance(u, dict) else getattr(u, key, default)
@@ -154,18 +175,20 @@ async def aextract_grounded(
     check_mode(mode)
     is_str = isinstance(source, str)
     has_text = bool(source.strip()) if is_str else any(str(_unit_field(u, 'text')).strip() for u in source)
-    imgs = images
-    if mode == 'vision' and not imgs and not is_str: imgs = [img for u in source if (img := _unit_field(u, 'image', None))][:6]
+    imgs = images or ([img for u in source if (img := _unit_field(u, 'image', None))][:6] if mode == 'vision' and not is_str else None)
     cur_prompt, data, verified, unverified, attempts = prompt, None, [], [], 0
     for attempt in range(1, max(1, max_retries + 1) + 1):
-        attempts = attempt
-        data = await acall_llm(cur_prompt, llm=llm, schema=schema, images=imgs if mode == 'vision' else None)
+        attempts, data = attempt, await acall_llm(cur_prompt, llm=llm, schema=schema, images=imgs if mode == 'vision' else None)
         qs = _collect_quotes(data)
-        verified, unverified = [], []
         if has_text: verified, unverified = _verify_quotes(source, qs, is_str, min_ratio)
+        elif qs and mode == 'vision' and not is_str and any(_has_visual_unit(u) for u in source):
+            verified, unverified = [], [q for q in qs if not any(_unit_field(u, 'words', None)
+                and locate_quote_bbox(_unit_field(u, 'words'), q, min_ratio=min_ratio) for u in source)]
+        else: verified, unverified = [], list(qs)
         if not unverified or attempt > max_retries: break
         cur_prompt = f'{prompt}\n\nThese quotes did not appear verbatim in the source: {unverified}. Fix them using exact verbatim quotes from the source, or remove unsupported claims.'
     return GroundedResult(data=data, quotes=verified, unverified=unverified, attempts=attempts)
+
 
 # %% #c63c8685
 @delegates(aextract_grounded)
@@ -284,16 +307,27 @@ def detail_regions(page:VisualPage):
         yield mark['kind'], (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
 
 # %% #80648c40
-def crop_image_region(image:bytes|dict, box:tuple[int,int,int,int], kind:str='detail')->dict[str,Any]:
-    "Crop `box` from `image` (`bytes` or `data_url` dict) into a PNG `data_url` detail dict."
-    with Image.open(io.BytesIO(_raw_img_bytes(image))) as orig:
+def crop_image_region(
+    image:bytes|dict, # Original page image (`bytes` or `data_url` dict)
+    box:tuple[int,int,int,int], # Pixel `(x0, y0, x1, y1)` crop region
+    kind:str='detail', # Context label stored on the returned crop dict
+    *,
+    page:int|None=None, # Explicit 1-based physical page number override
+    rotation:int=0, # Optional clockwise rotation in degrees before cropping
+)->dict[str,Any]:
+    "Crop `box` from `image` (`bytes` or `data_url` dict) into a PNG `data_url` detail dict, honoring EXIF/rotation."
+    with Image.open(io.BytesIO(_raw_img_bytes(image))) as raw_im:
+        orig = ImageOps.exif_transpose(raw_im)
+        if rotation: orig = orig.rotate(-int(rotation), expand=True)
         x0, y0, x1, y1 = box
         clamped = (max(0, int(x0)), max(0, int(y0)), min(orig.width, int(x1)), min(orig.height, int(y1)))
         stream = io.BytesIO()
         orig.crop(clamped).save(stream, format='PNG')
-    page_no = image.get('page', 1) if isinstance(image, dict) else 1
+        dims = (orig.width, orig.height)
+    page_no = page if page is not None else (image.get('page', 1) if isinstance(image, dict) else 1)
     return dict(data_url='data:image/png;base64,' + base64.b64encode(stream.getvalue()).decode('ascii'),
-        mime_type='image/png', page=page_no, box=clamped, context=kind)
+        mime_type='image/png', page=page_no, box=clamped, context=kind, size=dims)
+
 
 # %% #1ba3cf60
 @dataclass
@@ -602,3 +636,30 @@ def verify_field_evidence(
         if not verified: return [FieldEvidence('generated', verified=c_ok, rationale=rationale, citations=cites, source_mode=mode)]
         for ev in verified: ev.verified = ev.verified or c_ok
     return verified or ([FieldEvidence(kind, rationale=rationale, citations=cites, source_mode=mode)] if (rationale or cites) else [])
+
+
+# %% #942a4f5a
+def verify_sources(
+    sources:list[dict], # Proposed source citation dicts `{locator?, page?, quote?, unit_id?, document_id?}`
+    units:list[dict], # Read original units shown to the model
+    *,
+    mode:Mode='text', # `"text"` or `"vision"` verification mode
+    revision_id:str='', # Optional expected revision identifier
+    min_ratio:float=0.65, # Minimum fuzzy match ratio
+)->tuple:
+    "Verify citation dicts against `units` in both `text` and `vision` mode, returning `(verified, rejected)`."
+    check_mode(mode)
+    kept, rejected = [], []
+    for s in (x for x in (sources or ()) if isinstance(x, dict)):
+        q, loc = str(s.get('quote') or '').strip(), str(s.get('locator') or '')
+        if mode == 'vision':
+            page = s.get('page') or (int(m.group(0)) if (m := re.search(r'\d+', loc)) else 0)
+            ve = verify_vision_evidence(dict(page=page, quote=q, bbox=s.get('bbox') or s.get('bounding_box'),
+                document_id=str(s.get('document_id') or ''), unit_id=str(s.get('unit_id') or ''),
+                revision_id=str(s.get('revision_id') or revision_id)), units, revision_id=revision_id, min_ratio=min_ratio)
+            if ve.verified: kept.append(dict(s, page=ve.page, unit_id=ve.unit_id or s.get('unit_id', ''), document_id=ve.document_id or s.get('document_id', ''), verified=True))
+            else: rejected.append(s)
+        elif q and (m := locate_quote(units, q, locator=loc, min_ratio=min_ratio)) is not None:
+            kept.append(dict(s, locator=m.locator or loc, unit_id=m.unit_id or s.get('unit_id', ''), verified=True))
+        else: rejected.append(s)
+    return kept, rejected

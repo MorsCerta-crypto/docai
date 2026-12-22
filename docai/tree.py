@@ -16,12 +16,12 @@ __all__ = ['detect_heading', 'extract_refs', 'estimate_page_offset', 'verify_tre
            'MemoryIndexStore', 'IndexStore', 'DocIndex']
 
 # %% #ab9482ca
-import json, re
+import asyncio, json, re
 from dataclasses import dataclass, field
 from pathlib import Path
 from functools import partial
 from typing import Any, Callable
-from fastcore.aio import run_sync
+from fastcore.aio import maybe_await, run_sync
 from fastcore.basics import patch, groupby
 from fastcore.foundation import L
 from fastcore.meta import delegates
@@ -29,6 +29,7 @@ from .core import Doc, Mode, TreeNode, Unit, check_mode, estimate_tokens, norm_w
 from .read import aload_page_image, aread_doc
 from .index import *
 from .llm import acall_llm, amap_llm
+
 
 # %% #107a2325
 _all_ = ['MemoryIndexStore', 'IndexStore', 'DocIndex']
@@ -92,22 +93,30 @@ def estimate_page_offset(
     return max(votes, key=votes.get) if votes else 0
 
 # %% #e88a9c80
-async def _detect_toc(doc:Doc, units:list[Unit], llm:str|Callable|None, mode:Mode, toc_pages:int=8)->list[dict]:
-    if llm is None: return []
-    head_units = units[:max(1, toc_pages)]
+async def _toc_batch(doc:Doc, chunk:list[Unit], llm, mode:Mode)->dict:
     if mode == 'vision':
-        imgs = [u.image for u in head_units if u.image]
-        if not imgs: imgs = list(doc.page_images([u.page for u in head_units if u.page]).values())
-        if not imgs: return []
-        res = await acall_llm(_TOC_PROMPT, llm=llm, schema=dict, images=imgs[:toc_pages])
+        imgs = [u.image for u in chunk if u.image] or list(doc.page_images([u.page for u in chunk if u.page]).values())
+        if not imgs: return {}
+        res = await acall_llm(_TOC_PROMPT, llm=llm, schema=dict, images=imgs)
     else:
-        snippet = '\n\n'.join(f'--- {u.locator} ---\n{u.text[:1800]}' for u in head_units if u.text.strip())
-        if not snippet: return []
+        snippet = '\n\n'.join(f'--- {u.locator} ---\n{u.text[:1800]}' for u in chunk if u.text.strip())
+        if not snippet: return {}
         res = await acall_llm(f'{_TOC_PROMPT}\n\n{snippet[:14000]}', llm=llm, schema=dict)
-    if not isinstance(res, dict) or not res.get('has_toc'): return []
-    out = _toc_entries(res.get('entries') or [])
-    if out and mode == 'text': _align_toc(out, units)
-    return out
+    return res if isinstance(res, dict) else {}
+
+
+# %% #4e68f9ee
+async def _detect_toc(doc:Doc, units:list[Unit], llm:str|Callable|None, mode:Mode, toc_pages:int=8, max_toc_pages:int=20)->list[dict]:
+    if llm is None or not units: return []
+    step, entries, seen = max(1, toc_pages), [], set()
+    for off in range(0, min(len(units), max(step, max_toc_pages)), step):
+        res = await _toc_batch(doc, units[off:off+step], llm, mode)
+        if not res.get('has_toc'): break
+        fresh = [e for e in _toc_entries(res.get('entries') or []) if (k := (e['level'], e['title'].casefold(), e['page'])) not in seen and not seen.add(k)]
+        entries.extend(fresh)
+        if not fresh or not res.get('continues', off == 0 and len(entries) >= 8): break
+    if entries and any(u.text.strip() for u in units): _align_toc(entries, units)
+    return entries
 
 # %% #3d5e626e
 def _verify_node(n, by_page, window):
@@ -301,16 +310,20 @@ def build_nodes(
     has_heads = bool(page_heads) or any(u.heading or detect_heading(u.text) for u in units)
     if has_heads:
         all_nodes = _heading_nodes(root, document_id, units, page_heads)
+        _finalize_nodes(root, all_nodes, umap)
+        verify_tree(all_nodes, units)
         if optimize: all_nodes = optimize_tree(all_nodes)
     else:
         root.unit_ids = [u.id for u in units]
         all_nodes = [root]
     all_nodes = split_large_nodes(all_nodes, units, max_pages=max_pages, max_tokens=max_tokens)
-    ordered = _finalize_nodes(root, all_nodes, umap)
-    return L(verify_tree(ordered, units))
+    return L(_finalize_nodes(root, all_nodes, umap))
 
 
 # %% #40fb3406
+async def _emit_progress(cb:Callable|None, step:str, done:int, total:int):
+    if cb is not None: await maybe_await(cb(step, done, total))
+
 async def asummarize_tree(
     nodes:list[TreeNode], # Tree nodes to summarize bottom-up
     units:list[Unit], # Document units
@@ -320,16 +333,21 @@ async def asummarize_tree(
     min_units:int=1, # Minimum units in a leaf node to call the LLM
     concurrency:int=4, # Parallel LLM calls per tree level
     image_loader:Callable|None=None, # Revision-bound page image loader
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->L:
     "Enrich `TreeNode` summaries bottom-up using text (`mode='text'`) or page images (`mode='vision'`)."
     check_mode(mode)
     if llm is None: return L(nodes)
-    umap, kids = {u.id: u for u in units}, {}
-    for n in nodes: kids.setdefault(n.parent_id, []).append(n)
-    by_lvl = {}
-    for n in nodes: by_lvl.setdefault(n.level, []).append(n)
+    umap, kids, by_lvl = {u.id: u for u in units}, {}, {}
+    for n in nodes:
+        kids.setdefault(n.parent_id, []).append(n)
+        by_lvl.setdefault(n.level, []).append(n)
     one = partial(_summarize_node, umap=umap, kids=kids, llm=llm, mode=mode, min_units=min_units, image_loader=image_loader)
-    for lvl in sorted(by_lvl, reverse=True): await amap_llm(one, by_lvl[lvl], concurrency=concurrency)
+    done, total = 0, len(nodes)
+    for lvl in sorted(by_lvl, reverse=True):
+        await amap_llm(one, by_lvl[lvl], concurrency=concurrency)
+        done += len(by_lvl[lvl])
+        await _emit_progress(on_progress, 'summarize_tree', done, total)
     return L(nodes)
 
 
@@ -345,15 +363,15 @@ async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units, image_lo
     if not cs and len(n.unit_ids) < min_units: return
     imgs = None
     if cs:
+        own = '\n\n'.join(umap[uid].text[:1200] for uid in n.unit_ids[:3] if uid in umap and umap[uid].text.strip())
         body = '\n'.join(f'- {c.title} (pp. {c.page_start}-{c.page_end}): {c.summary}' for c in cs)
-        prompt = f'Write a concise 1-2 sentence summary for section "{n.title}" from its subsections:\n{body[:8000]}'
+        prompt = f'Write a concise 1-2 sentence summary for section "{n.title}" from its content and subsections:' + (f'\nOwn section text:\n{own[:3000]}' if own else '') + f'\nSubsections:\n{body[:8000]}'
     elif mode == 'vision':
         members = [umap[uid] for uid in n.unit_ids[:6] if uid in umap]
-        imgs = [await aload_page_image(image_loader, u.document_id, u.page, u.version_id)
-            if image_loader is not None else u.image for u in members]
-        imgs = [img for img in imgs if img]
-        if not imgs: prompt = _summary_text(n, umap)
-        else: prompt = f'Write a concise 1-2 sentence summary of section "{n.title}" shown in these page images, noting key figures, tables, or rules.'
+        raw_imgs = (await asyncio.gather(*(aload_page_image(image_loader, u.document_id, u.page, u.version_id) for u in members))
+            if image_loader else [u.image for u in members])
+        imgs = [img for img in raw_imgs if img]
+        prompt = f'Write a concise 1-2 sentence summary of section "{n.title}" shown in these page images, noting key figures, tables, or rules.' if imgs else _summary_text(n, umap)
     else: prompt = _summary_text(n, umap)
     if not prompt: return
     txt = await acall_llm(prompt, llm=llm, images=imgs)
@@ -422,8 +440,9 @@ async def abuild_tree(
     max_pages:int=10, # Max pages per leaf node before recursive splitting
     max_tokens:int=16000, # Max tokens per leaf node before recursive splitting
     optimize:bool=True, # Collapse redundant shallow subtrees
-    summarize:bool=True, # Run bottom-up LLM summaries when `llm` is provided
+    summarize:bool=False, # Run bottom-up LLM summaries when `llm` is provided
     concurrency:int=4, # Parallel summary calls
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->DocTree:
     "Build a PageIndex `DocTree` in `text` or `vision` mode."
     check_mode(mode)
@@ -434,8 +453,12 @@ async def abuild_tree(
     if not headings and llm is not None: headings = await _detect_toc(d, units, llm, mode, toc_pages=toc_pages)
     nodes = build_nodes(d.id, units, title=d.filename or d.id, headings=headings,
         max_pages=max_pages, max_tokens=max_tokens, optimize=optimize)
-    if summarize and llm is not None: nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency, image_loader=d.image_loader)
+    await _emit_progress(on_progress, 'build_tree', 1, 2 if (summarize and llm is not None) else 1)
+    if summarize and llm is not None:
+        nodes = await asummarize_tree(nodes, units, llm=llm, mode=mode, concurrency=concurrency,
+            image_loader=d.image_loader, on_progress=on_progress)
     return DocTree(document_id=d.id, filename=d.filename or d.id, nodes=nodes, units=units, mode=mode, image_loader=d.image_loader)
+
 
 # %% #8af7eedf
 @delegates(abuild_tree)
@@ -459,16 +482,23 @@ async def abuild_index(
     max_pages:int=10, # Max pages per leaf node
     max_tokens:int=16000, # Max tokens per leaf node
     optimize:bool=True, # Optimize tree hierarchy
-    summarize:bool=True, # Summarize nodes when `llm` is provided
+    summarize:bool=False, # Summarize nodes when `llm` is provided
+    concurrency:int=4, # Maximum concurrent documents processed
+    on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->DocIndex:
     "Build a multi-document `DocIndex` in `text` or `vision` mode."
     check_mode(mode)
-    trees = []
-    for item in docs:
-        if isinstance(item, DocTree): trees.append(item)
-        else: trees.append(await abuild_tree(item, llm=llm, mode=mode, max_pages=max_pages,
-            max_tokens=max_tokens, optimize=optimize, summarize=summarize))
-    return DocIndex.from_trees(trees)
+    done, total = 0, len(docs)
+    async def _one(item):
+        nonlocal done
+        t = item if isinstance(item, DocTree) else await abuild_tree(item, llm=llm, mode=mode, max_pages=max_pages,
+            max_tokens=max_tokens, optimize=optimize, summarize=summarize, concurrency=concurrency)
+        done += 1
+        await _emit_progress(on_progress, 'build_index', done, total)
+        return t
+    trees = await amap_llm(_one, list(docs), concurrency=concurrency)
+    return DocIndex.from_trees(list(trees))
+
 
 # %% #7c9cbcf2
 @delegates(abuild_index)
