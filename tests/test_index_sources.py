@@ -1,10 +1,12 @@
-import json, os, asyncpg
+import json, os, asyncpg, pytest
 from docai.core import Doc, Page, Source
 from docai.pg import PgSchema, PostgresIndexStore
 from docai.search import asearch_units, atree_search
 from pathlib import Path
 from docai.read import read_doc
 from docai.tree import DocIndex, build_tree
+
+pytestmark = pytest.mark.skipif(not os.environ.get('TEST_DATABASE_URL'), reason='TEST_DATABASE_URL not set')
 
 
 async def test_postgres_scopes_and_original_revisions():

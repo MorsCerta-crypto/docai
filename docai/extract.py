@@ -740,7 +740,8 @@ def _merge_group_field(prev:dict|None, cur:dict|None)->dict|None:
 
 # %% #10059055
 def _group_row_sig(row:dict, group:GroupSpec)->str:
-    vals = tuple((f.name, row[f.name].get('value')) for f in group.fields if f.name in row)
+    fnames = [f['name'] if isinstance(f, dict) else f.name for f in group.fields]
+    vals = tuple((fn, row[fn].get('value')) for fn in fnames if fn in row)
     subs = tuple((g.name, tuple(_group_row_sig(item, g) for item in row[g.name]) if isinstance(row[g.name], list)
         else _group_row_sig(row[g.name], g)) for g in group.groups if g.name in row and row[g.name] is not None)
     return repr((vals, subs))
@@ -767,8 +768,9 @@ def merge_group_trees(
 )->dict:
     "Merge two decoded extraction trees according to `group`, arbitrating fields by `(verified, confidence)`."
     if not prev: return cur
-    out = {f.name: m for f in group.fields if (f.name in prev or f.name in cur)
-        and (m := _merge_group_field(prev.get(f.name), cur.get(f.name))) is not None}
+    fnames = [f['name'] if isinstance(f, dict) else f.name for f in group.fields]
+    out = {fn: m for fn in fnames if (fn in prev or fn in cur)
+        and (m := _merge_group_field(prev.get(fn), cur.get(fn))) is not None}
     for child in group.groups:
         pv, cv, lw = prev.get(child.name), cur.get(child.name), (prev_window or {}).get(child.name)
         if child.cardinality == 'many': out[child.name] = _merge_many_group_rows(list(pv or ()), list(cv or ()), child, lw or ())

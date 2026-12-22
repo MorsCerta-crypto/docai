@@ -159,6 +159,15 @@ def _verify_quotes(source, quotes, is_str, min_ratio):
         (verified.append(m) if m is not None else unverified.append(q))
     return verified, unverified
 
+# %% #ff47aa82
+def _verify_quote_batch(source, quotes, is_str, mode, min_ratio):
+    has_text = bool(source.strip()) if is_str else any(str(_unit_field(u, 'text')).strip() for u in source)
+    if has_text: return _verify_quotes(source, quotes, is_str, min_ratio)
+    if quotes and mode == 'vision' and not is_str and any(_has_visual_unit(u) for u in source):
+        return [], [q for q in quotes if not any(_unit_field(u, 'words', None)
+            and locate_quote_bbox(_unit_field(u, 'words'), q, min_ratio=min_ratio) for u in source)]
+    return [], list(quotes)
+
 # %% #3a0d5fff
 async def aextract_grounded(
     source:str|list, # Original text string or list of `Unit`/dict items
@@ -475,15 +484,6 @@ def _ground_unit_bbox(unit, quote:str, norm_box, fallback:str, min_ratio:float):
     words = _unit_field(unit, 'words', None)
     if not words or not (quote or fallback): return norm_box
     return locate_quote_bbox(words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box
-
-# %% #ff47aa82
-def _verify_quote_batch(source, quotes, is_str, mode, min_ratio):
-    has_text = bool(source.strip()) if is_str else any(str(_unit_field(u, 'text')).strip() for u in source)
-    if has_text: return _verify_quotes(source, quotes, is_str, min_ratio)
-    if quotes and mode == 'vision' and not is_str and any(_has_visual_unit(u) for u in source):
-        return [], [q for q in quotes if not any(_unit_field(u, 'words', None)
-            and locate_quote_bbox(_unit_field(u, 'words'), q, min_ratio=min_ratio) for u in source)]
-    return [], list(quotes)
 
 # %% #4192ac88
 def verify_vision_evidence(
