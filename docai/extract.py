@@ -13,7 +13,8 @@ Docs: https://MorsCerta-crypto.github.io/docai/extract.md"""
 # %% auto #0
 __all__ = ['PageGrouping', 'PageClassification', 'ExtractionResult', 'field_evidence_schema', 'aextract', 'extract',
            'visual_fields', 'Classification', 'aclassify', 'classify', 'asplit_doc', 'split_doc', 'PageDecision',
-           'PageSection', 'group_page_sections', 'aclassify_pages', 'classify_pages']
+           'PageSection', 'group_page_sections', 'aclassify_pages', 'classify_pages', 'GroupSpec', 'build_group_schema',
+           'validate_group_identities', 'page_slots', 'page_windows', 'merge_group_trees']
 
 # %% #b8c9a477
 import asyncio
@@ -631,3 +632,146 @@ async def aclassify_pages(
 def classify_pages(doc:Doc|str|Path|bytes, labels:list[str]|dict[str,str], **kwargs)->PageClassification:
     "Synchronous wrapper around `aclassify_pages`."
     return run_sync(aclassify_pages(doc, labels, **kwargs))
+
+# %% #9984b624
+@dataclass(frozen=True)
+class GroupSpec:
+    "Declarative extraction group node supporting nested single/repeated groups and composite `identity_fields`."
+    name:str # Group property or tool name
+    title:str='' # Optional display title
+    description:str='' # Optional description shown in JSON schema
+    cardinality:str='one' # `"one"` for object group, `"many"` for array of objects
+    fields:tuple=()# Field specs exposing `name`, optional `value_json_schema()`, and optional `field_kind`
+    identity_fields:tuple[str,...]=() # Field names uniquely identifying rows when `cardinality="many"`
+    groups:tuple['GroupSpec',...]=() # Nested child groups
+
+# %% #ebdfbe33
+def _default_group_field_schema(spec)->dict:
+    val = spec.value_json_schema() if hasattr(spec, 'value_json_schema') else (spec.get('schema') if isinstance(spec, dict) else dict(type='string'))
+    kind = spec.get('field_kind', 'extracted') if isinstance(spec, dict) else getattr(spec, 'field_kind', 'extracted')
+    return field_evidence_schema(val, field_kind=kind)
+
+def build_group_schema(
+    group:GroupSpec, # Root group specification
+    prefix:str='', # Internal dot prefix for nested group paths
+    *,
+    field_schema:Callable|None=None, # Optional `spec -> json_schema` override for each field
+)->tuple:
+    "Build a nested JSON schema and flat list of child `group_paths` for `group`."
+    mk_field = field_schema or _default_group_field_schema
+    props, req, group_paths = {}, [], []
+    for f in group.fields:
+        fname = f['name'] if isinstance(f, dict) else f.name
+        props[fname] = mk_field(f)
+        req.append(fname)
+    for child in group.groups:
+        child_path = f'{prefix}{child.name}'
+        group_paths.append(child_path)
+        child_obj, sub_paths = build_group_schema(child, child_path + '.', field_schema=mk_field)
+        group_paths.extend(sub_paths)
+        props[child.name] = dict(type='array', description=child.description or child.title or child.name, items=child_obj) if child.cardinality == 'many' else child_obj
+        req.append(child.name)
+    return dict(type='object', properties=props, required=req), group_paths
+
+# %% #4b454b46
+def validate_group_identities(rows:list[dict], group:GroupSpec, path:str):
+    "Verify that every row in `rows` has unique, non-empty scalar values for `group.identity_fields`."
+    seen = set()
+    for row in rows:
+        key = tuple((row.get(id_f) or {}).get('value') if isinstance(row.get(id_f), dict) else row.get(id_f) for id_f in group.identity_fields)
+        if any(v is None or v == '' or isinstance(v, (dict, list)) for v in key):
+            raise ValueError(f'Missing or non-scalar identity in {path}')
+        if key in seen: raise ValueError(f'Duplicate identity in {path}: {key}')
+        seen.add(key)
+
+# %% #e716f1f7
+def page_slots(parts:list[str], images:list[dict]|None, page_offset:int=0)->list[tuple]:
+    "Align text page chunks and image dicts onto `(text, images, physical_page)` slots."
+    if not images: return [(p, [], page_offset + i + 1) for i, p in enumerate(parts)]
+    by_page = {}
+    for img in images: by_page.setdefault(int(img.get('page', 1)), []).append(img)
+    groups = list(by_page.items())
+    if not parts: return [('', imgs, pno) for pno, imgs in groups]
+    if len(parts) == len(groups): return [(parts[i], imgs, pno) for i, (pno, imgs) in enumerate(groups)]
+    physical = bool(page_offset and all(p > page_offset for p in by_page))
+    slots = []
+    for i in range(max(len(parts), len(groups))):
+        pno = page_offset + i + 1 if i < len(parts) else groups[i][0]
+        imgs = by_page.get(pno if physical else i + 1, []) if i < len(parts) else groups[i][1]
+        slots.append((parts[i] if i < len(parts) else '', imgs, pno))
+    return slots
+
+# %% #ac540596
+def page_windows(
+    text:str, # Full text joined by `separator`
+    images:list[dict]|None, # Optional page image dicts with 1-based `page`
+    *,
+    max_pages:int, # Maximum pages per window
+    max_images:int, # Maximum images per window
+    page_offset:int=0, # Offset added to text-derived page numbers
+    separator:str='\f', # Page separator used to split `text`
+)->list[tuple]:
+    "Partition text pages and images into overlapping `(window_text, window_images, page_numbers)` tuples."
+    parts = text.split(separator) if text else []
+    max_p, max_i = max(1, int(max_pages or 1)), max(1, int(max_images or 1))
+    slots = page_slots(parts, images, page_offset)
+    if len(slots) <= max_p and (not images or len(images) <= max_i): return [(text, images, None)]
+    win_cap, out, start = min(max_p, max_i) if images else max_p, [], 0
+    while start < len(slots):
+        end = min(len(slots), start + win_cap)
+        while images and end > start + 1 and sum(len(s[1]) for s in slots[start:end]) > max_i: end -= 1
+        win = slots[start:end]
+        out.append((separator.join(s[0] for s in win) if parts else '',
+            [img for s in win for img in s[1]] or None, [s[2] for s in win]))
+        if end >= len(slots): break
+        start = end - 1 if end - start > 1 else end
+    return out
+
+# %% #02339606
+def _group_field_filled(item)->bool: return isinstance(item, dict) and item.get('value') not in (None, '', [], {})
+
+def _merge_group_field(prev:dict|None, cur:dict|None)->dict|None:
+    if not _group_field_filled(prev): return cur if _group_field_filled(cur) else prev
+    if not _group_field_filled(cur): return prev
+    pv, cv = prev.get('value'), cur.get('value')
+    cur_wins = (bool(cur.get('verified')), cur.get('confidence') or 0) > (bool(prev.get('verified')), prev.get('confidence') or 0)
+    if isinstance(pv, list) and isinstance(cv, list): return dict(cur if cur_wins else prev, value=pv + [x for x in cv if x not in pv])
+    return cur if cur_wins else prev
+
+# %% #10059055
+def _group_row_sig(row:dict, group:GroupSpec)->str:
+    vals = tuple((f.name, row[f.name].get('value')) for f in group.fields if f.name in row)
+    subs = tuple((g.name, tuple(_group_row_sig(item, g) for item in row[g.name]) if isinstance(row[g.name], list)
+        else _group_row_sig(row[g.name], g)) for g in group.groups if g.name in row and row[g.name] is not None)
+    return repr((vals, subs))
+
+def _merge_many_group_rows(p_rows:list[dict], c_rows:list[dict], child:GroupSpec, last_rows=())->list[dict]:
+    key_fn = (lambda r: tuple(r.get(k, {}).get('value') for k in child.identity_fields)) if child.identity_fields else (lambda r: _group_row_sig(r, child))
+    mergeable = None if child.identity_fields else {key_fn(r) for r in last_rows}
+    out = list(p_rows)
+    idx = {key_fn(r): i for i, r in enumerate(out)}
+    for row in c_rows:
+        k = key_fn(row)
+        if k in idx and (mergeable is None or k in mergeable): out[idx[k]] = merge_group_trees(out[idx[k]], row, child)
+        else:
+            if child.identity_fields or k not in idx: idx[k] = len(out)
+            out.append(row)
+    return out
+
+# %% #b2fc1618
+def merge_group_trees(
+    prev:dict|None, # Accumulated decoded tree from earlier windows
+    cur:dict, # Decoded tree from the current window
+    group:GroupSpec, # Group tree definition governing fields, cardinalities, and identities
+    prev_window:dict|None=None, # Decoded tree from the immediately preceding window (for `last_rows` dedup)
+)->dict:
+    "Merge two decoded extraction trees according to `group`, arbitrating fields by `(verified, confidence)`."
+    if not prev: return cur
+    out = {f.name: m for f in group.fields if (f.name in prev or f.name in cur)
+        and (m := _merge_group_field(prev.get(f.name), cur.get(f.name))) is not None}
+    for child in group.groups:
+        pv, cv, lw = prev.get(child.name), cur.get(child.name), (prev_window or {}).get(child.name)
+        if child.cardinality == 'many': out[child.name] = _merge_many_group_rows(list(pv or ()), list(cv or ()), child, lw or ())
+        elif pv is not None and cv is not None: out[child.name] = merge_group_trees(pv, cv, child, lw)
+        elif pv is not None or cv is not None: out[child.name] = pv if cv is None else cv
+    return out

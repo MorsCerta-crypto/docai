@@ -322,3 +322,41 @@ async def test_aread_doc_ocr_true_with_default_none_backend():
     from pathlib import Path
     doc = await aread_doc(Path('tests/fixtures/documents/xberg-fixture.pdf'), ocr=True)
     assert doc.metadata.get('ocr_used') is False and doc.n_pages >= 1
+
+
+@pytest.mark.asyncio
+async def test_aread_doc_parse_cache_and_isolation():
+    from docai import read as read_mod
+    read_mod.clear_doc_parse_cache()
+    d1 = await read_mod.aread_doc(b'Cacheable contract text', filename='a.txt', use_cache=True)
+    d1.metadata['mutated'] = True
+    assert len(read_mod._DOC_PARSE_CACHE) == 1
+    d2 = await read_mod.aread_doc(b'Cacheable contract text', filename='b.txt', use_cache=True, document_id='host-1')
+    assert len(read_mod._DOC_PARSE_CACHE) == 1 and 'mutated' not in d2.metadata and d2.id == 'host-1' and d2.filename == 'b.txt'
+    read_mod.clear_doc_parse_cache()
+    assert len(read_mod._DOC_PARSE_CACHE) == 0
+
+
+@pytest.mark.asyncio
+async def test_aread_doc_container_path_units():
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, 'w') as zf: zf.writestr('docs/a.txt', 'alpha clause')
+    zdoc = await aread_doc(zbuf.getvalue(), filename='bundle.zip')
+    zunits = zdoc.to_units()
+    assert zunits[0].metadata['container_path'] == 'bundle.zip/docs/a.txt'
+    assert zunits[0].id == (await aread_doc(zbuf.getvalue(), filename='bundle.zip')).to_units()[0].id
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg['Subject'] = 'Offer'
+    msg.set_content('See attachment.')
+    msg.add_attachment(b'Attached terms', maintype='text', subtype='plain', filename='note.txt')
+    edoc = await aread_doc(msg.as_bytes(), filename='mail.eml')
+    paths = [u.metadata['container_path'] for u in edoc.to_units()]
+    assert paths == ['mail.eml', 'mail.eml/note.txt'] and 'Attached terms' in edoc.pages[1].text
+
+
+def test_verify_sources_marks_scan_units():
+    from docai.ground import verify_sources
+    units = [dict(id='scan-1', document_id='d1', version_id='rev-1', page=1, text='', image=b'png')]
+    kept, rejected = verify_sources([dict(page=1, revision_id='rev-1', bbox=[0.1, 0.1, 0.5, 0.5])], units, mode='vision')
+    assert not rejected and kept[0]['unit_id'] == 'scan-1' and kept[0]['is_scan'] is True

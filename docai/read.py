@@ -13,13 +13,13 @@ Docs: https://MorsCerta-crypto.github.io/docai/read.md"""
 # %% auto #0
 __all__ = ['NamedFile', 'ImageQuality', 'ArchiveLimits', 'ArchiveInspection', 'ArchiveError', 'inspect_archive', 'decode_text',
            'strip_html', 'parse_email_bytes', 'extract_msg_fallback', 'expand_container', 'text_quality',
-           'prepare_image', 'chunk_image', 'VisionConfig', 'cap_image_bytes', 'prepare_vision_images', 'render_pages',
-           'render_page_image', 'clear_page_image_cache', 'render_page_image_cached', 'read_xlsx_doc',
-           'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc', 'is_blank_image', 'aload_page_image', 'aread_doc',
-           'read_doc']
+           'prepare_image', 'chunk_image', 'image_detail_views', 'VisionConfig', 'cap_image_bytes',
+           'prepare_vision_images', 'render_pages', 'render_page_image', 'clear_page_image_cache',
+           'render_page_image_cached', 'read_xlsx_doc', 'read_xlsx_tables', 'query_xlsx_table', 'read_docx_doc',
+           'is_blank_image', 'aload_page_image', 'clear_doc_parse_cache', 'aread_doc', 'read_doc']
 
 # %% #216ab18e
-import base64, hashlib, inspect, io, math, mimetypes, re, shutil, stat, subprocess, tempfile, zipfile
+import base64, hashlib, inspect, io, logging, math, mimetypes, re, shutil, stat, subprocess, tempfile, zipfile
 from collections import OrderedDict
 from . import __version__
 from dataclasses import asdict, dataclass, field, replace
@@ -278,6 +278,40 @@ def chunk_image(
             if y + max_height >= h: break
             y += step
         return out
+
+# %% #0d521fc5
+def _image_chunks(image:dict, remaining:int, *, max_height:int=2048, overlap:int=128)->tuple:
+    if image.get('box'): return [image], remaining
+    raw_bytes = base64.b64decode(image['data_url'].split(',', 1)[1])
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im: w, h = im.size
+        chunks = list(chunk_image(raw_bytes, max_height=max_height, overlap=overlap, fmt='PNG'))
+    except Exception as error:
+        logging.getLogger(__name__).warning('Keeping original image without detail crops: %s', error)
+        return [image], remaining
+    if len(chunks) < 2 or len(chunks) - 1 > remaining: return [image], remaining
+    step = max(1, max_height - overlap)
+    def _view(i, chunk):
+        return dict(image, data_url='data:image/png;base64,' + base64.b64encode(chunk).decode('ascii'),
+            mime_type='image/png', page=image.get('page', 1), box=(0, i * step, w, min(h, i * step + max_height)))
+    views = [_view(i, chunk) for i, chunk in enumerate(chunks)]
+    return views, remaining - (len(chunks) - 1)
+
+# %% #f6f2f640
+def image_detail_views(
+    images:list[dict], # Original page image dicts with `data_url` and 1-based `page`
+    max_images:int, # Maximum total images allowed including generated vertical crops
+    *,
+    max_height:int=2048, # Maximum height per vertical slice
+    overlap:int=128, # Overlap in pixels between adjacent slices
+)->list[dict]:
+    "Expand tall `data_url` page images into overlapping PNG detail views within `max_images`."
+    if len(images) > max_images: raise ValueError('Original pages exceed the configured image budget; no pages were dropped')
+    remaining, views = max_images - len(images), []
+    for image in images:
+        image_views, remaining = _image_chunks(image, remaining, max_height=max_height, overlap=overlap)
+        views.extend(image_views)
+    return views
 
 # %% #b17af84b
 ImageQuality = Literal['auto', 'low', 'medium', 'high', 'ultra_high', 'original']
@@ -839,6 +873,50 @@ def _read_office_doc(data, fname, suffix):
     try: return reader(data, fname)
     except ImportError: return
 
+# %% #c31ce5e5
+_DOC_PARSE_CACHE = OrderedDict()
+
+def clear_doc_parse_cache():
+    "Clear the process-local LRU cache used by `aread_doc(use_cache=True)`."
+    _DOC_PARSE_CACHE.clear()
+
+def _clone_doc(doc:Doc)->Doc:
+    pages = L(replace(p, metadata=dict(p.metadata)) for p in doc.pages)
+    return replace(doc, pages=pages, outline=[dict(o) for o in doc.outline], metadata=dict(doc.metadata))
+
+# %% #72868374
+def _tag_container_pages(sub:Doc, container_path:str, offset:int, extra:dict|None=None):
+    meta = dict(container_path=container_path, source_filename=Path(container_path).name, **(extra or {}))
+    pages = [replace(p, number=offset + i + 1, metadata=dict(p.metadata, **meta)) for i, p in enumerate(sub.pages)]
+    outline = [dict(o, page=(int(o['page']) + offset) if isinstance(o.get('page'), int) else o.get('page'), container_path=container_path) for o in sub.outline]
+    return pages, outline
+
+# %% #bdf2d7fa
+async def _read_container_doc(data:bytes, fname:str, suffix:str, mime:str, *, mode:Mode, dpi:int, max_dim:int,
+    ocr:bool, ocr_fn:Callable|None, ocr_backend:str, ocr_language:str, force_ocr:bool, min_text_density:int, max_pages:int)->Doc:
+    sub_kw = dict(mode=mode, dpi=dpi, max_dim=max_dim, ocr=ocr, ocr_fn=ocr_fn, ocr_backend=ocr_backend,
+        ocr_language=ocr_language, force_ocr=force_ocr, min_text_density=min_text_density, max_pages=max_pages)
+    if suffix == '.msg':
+        doc = await _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr)
+        pages, outline = _tag_container_pages(doc, fname, 0)
+        return replace(doc, pages=L(pages), outline=outline, metadata=dict(doc.metadata, container_entries=[fname]))
+    pages, outline, entries = [], [], []
+    if suffix == '.eml':
+        parsed = parse_email_bytes(data, include_attachments=True)
+        entries.append(fname)
+        pages.append(Page(1, parsed['text'], metadata=dict(container_path=fname, source_filename=fname, headers=parsed['headers'])))
+        items = [(f'{fname}/{att}', raw, dict(attachment_index=i)) for i, (att, raw) in enumerate(parsed['attachments']) if raw]
+    else: items = [(f'{fname}/{name}', raw, {}) for name, raw in expand_container(fname, data, expand_email=True)]
+    for cpath, raw, extra in items:
+        entries.append(cpath)
+        sub = await _aread_doc(raw, filename=Path(cpath).name, **sub_kw)
+        sp, so = _tag_container_pages(sub, cpath, len(pages), extra)
+        pages.extend(sp)
+        outline.extend(so)
+    meta = dict(reader='container', container_type=suffix.lstrip('.'), container_entries=entries, parser_version=f'docai:{__version__}')
+    return Doc(filename=fname, pages=L(pages) or L([Page(1, '', status='empty', metadata=dict(container_path=fname))]),
+        outline=outline, metadata=meta, source_bytes=data, mime_type=mime)
+
 # %% #2052cf0c
 async def _aread_doc(
     src:str|Path|bytes|Doc, # File path, raw bytes, or existing `Doc`
@@ -863,8 +941,11 @@ async def _aread_doc(
         return src
     data, fname = _doc_source(src, filename)
     suffix, mime = Path(fname).suffix.lower(), _guess_mime(fname, data)
-    native = _read_text_doc(data, fname, suffix, mime)
-    if native is None: native = _read_office_doc(data, fname, suffix)
+    if suffix in {'.zip', '.eml', '.msg'}:
+        return await _read_container_doc(data, fname, suffix, mime, mode=mode, dpi=dpi, max_dim=max_dim,
+            ocr=ocr, ocr_fn=ocr_fn, ocr_backend=ocr_backend, ocr_language=ocr_language,
+            force_ocr=force_ocr, min_text_density=min_text_density, max_pages=max_pages)
+    native = _read_text_doc(data, fname, suffix, mime) or _read_office_doc(data, fname, suffix)
     if native is not None: return native
     if mime.startswith('image/') or suffix in {'.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff'}:
         return await _read_image_doc(data, fname, mime, mode, max_dim, ocr_fn, ocr_backend, ocr_language)
@@ -873,17 +954,41 @@ async def _aread_doc(
     if ocr_fn is not None: return await _read_with_ocr_fn(data, fname, mime, ocr_fn, force_ocr=force_ocr, min_text_density=min_text_density)
     return await _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr)
 
+# %% #ebd8d2af
+async def _aread_doc_cached(src, cache_max_entries:int, **kwargs)->Doc:
+    data, fname = _doc_source(src, kwargs.get('filename'))
+    opts = tuple(sorted((k, v) for k, v in kwargs.items() if k != 'filename'))
+    key = (hashlib.sha256(data).hexdigest(), f'docai:{__version__}', opts)
+    if key in _DOC_PARSE_CACHE:
+        _DOC_PARSE_CACHE.move_to_end(key)
+        return replace(_clone_doc(_DOC_PARSE_CACHE[key]), filename=fname)
+    doc = await _aread_doc(data, **{**kwargs, 'filename': fname})
+    doc.metadata.setdefault('parser_version', f'docai:{__version__}')
+    if cache_max_entries > 0:
+        _DOC_PARSE_CACHE[key] = _clone_doc(doc)
+        _DOC_PARSE_CACHE.move_to_end(key)
+        while len(_DOC_PARSE_CACHE) > cache_max_entries: _DOC_PARSE_CACHE.popitem(last=False)
+    return doc
+
 # %% #a0dbfc96
 @delegates(_aread_doc)
 async def aread_doc(
     src:str|Path|bytes|Doc, # Source document
-    *, document_id:str|None=None, version_id:str|None=None, **kwargs,
+    *,
+    document_id:str|None=None, # Optional host document identifier
+    version_id:str|None=None, # Optional immutable original revision identifier
+    use_cache:bool=False, # Cache parsed `Doc` in-memory by `(sha256, parser_version, options)`
+    cache_max_entries:int=32, # Maximum cached documents retained in LRU order
+    **kwargs,
 )->Doc:
     "Read every physical page with optional host document and immutable revision identifiers."
-    doc = await _aread_doc(src, **kwargs)
+    if use_cache and not isinstance(src, Doc) and kwargs.get('ocr_fn') is None:
+        doc = await _aread_doc_cached(src, cache_max_entries, **kwargs)
+    else:
+        doc = await _aread_doc(src, **kwargs)
+        doc.metadata.setdefault('parser_version', f'docai:{__version__}')
     if document_id is not None or version_id is not None:
         doc = replace(doc, id=document_id or doc.id, version_id=version_id or doc.version_id)
-    doc.metadata.setdefault('parser_version', f'docai:{__version__}')
     return doc
 
 # %% #a7ab6234

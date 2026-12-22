@@ -174,17 +174,12 @@ async def aextract_grounded(
     "Run structured extraction and verify returned quotes against `source`, retrying unverified quotes."
     check_mode(mode)
     is_str = isinstance(source, str)
-    has_text = bool(source.strip()) if is_str else any(str(_unit_field(u, 'text')).strip() for u in source)
     imgs = images or ([img for u in source if (img := _unit_field(u, 'image', None))][:6] if mode == 'vision' and not is_str else None)
     cur_prompt, data, verified, unverified, attempts = prompt, None, [], [], 0
     for attempt in range(1, max(1, max_retries + 1) + 1):
         attempts, data = attempt, await acall_llm(cur_prompt, llm=llm, schema=schema, images=imgs if mode == 'vision' else None)
         qs = _collect_quotes(data)
-        if has_text: verified, unverified = _verify_quotes(source, qs, is_str, min_ratio)
-        elif qs and mode == 'vision' and not is_str and any(_has_visual_unit(u) for u in source):
-            verified, unverified = [], [q for q in qs if not any(_unit_field(u, 'words', None)
-                and locate_quote_bbox(_unit_field(u, 'words'), q, min_ratio=min_ratio) for u in source)]
-        else: verified, unverified = [], list(qs)
+        verified, unverified = _verify_quote_batch(source, qs, is_str, mode, min_ratio)
         if not unverified or attempt > max_retries: break
         cur_prompt = f'{prompt}\n\nThese quotes did not appear verbatim in the source: {unverified}. Fix them using exact verbatim quotes from the source, or remove unsupported claims.'
     return GroundedResult(data=data, quotes=verified, unverified=unverified, attempts=attempts)
@@ -465,11 +460,30 @@ def _has_visual_unit(unit)->bool:
     return bool(_unit_field(unit, 'image', None)) or str(_unit_field(unit, 'read_status', '') or meta.get('render_mode', '')) in ('vision_only', 'vision')
 
 
+# %% #cd852e45
+def _unit_meta(unit)->tuple[str,str,str,str,Any]:
+    uid = str(_unit_field(unit, 'id', '') or _unit_field(unit, 'unit_id', ''))
+    doc_id = str(_unit_field(unit, 'document_id', ''))
+    rev = str(_unit_field(unit, 'version_id', '') or _unit_field(unit, 'revision_id', ''))
+    text = str(_unit_field(unit, 'text', '') or '')
+    return uid, doc_id, rev, text, _unit_field(unit, 'page', _unit_field(unit, 'number', None))
+
+def _is_scan_unit(unit)->bool: return bool(_has_visual_unit(unit) and not str(_unit_field(unit, 'text', '') or '').strip())
+
 # %% #783fd99d
 def _ground_unit_bbox(unit, quote:str, norm_box, fallback:str, min_ratio:float):
     words = _unit_field(unit, 'words', None)
     if not words or not (quote or fallback): return norm_box
     return locate_quote_bbox(words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box
+
+# %% #ff47aa82
+def _verify_quote_batch(source, quotes, is_str, mode, min_ratio):
+    has_text = bool(source.strip()) if is_str else any(str(_unit_field(u, 'text')).strip() for u in source)
+    if has_text: return _verify_quotes(source, quotes, is_str, min_ratio)
+    if quotes and mode == 'vision' and not is_str and any(_has_visual_unit(u) for u in source):
+        return [], [q for q in quotes if not any(_unit_field(u, 'words', None)
+            and locate_quote_bbox(_unit_field(u, 'words'), q, min_ratio=min_ratio) for u in source)]
+    return [], list(quotes)
 
 # %% #4192ac88
 def verify_vision_evidence(
@@ -483,22 +497,19 @@ def verify_vision_evidence(
     "Verify a vision citation against viewed pages, revision, normalized bbox, native text, and optional page word boxes."
     ev, raw_bbox = _coerce_vision_evidence(evidence)
     norm_box = normalize_bbox(raw_bbox)
-    if raw_bbox is not None and norm_box is None and not ev.quote:
-        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'invalid_bbox', 'vision', ev.document_id, ev.unit_id)
+    def _fail(reason, rev=ev.revision_id, doc_id=ev.document_id, uid=ev.unit_id):
+        return VisionEvidence(ev.page, rev, None, ev.quote, False, reason, 'vision', doc_id, uid)
+    if raw_bbox is not None and norm_box is None and not ev.quote: return _fail('invalid_bbox')
     unit = _find_viewed_unit(viewed_units, ev.page, ev.document_id)
-    if unit is None:
-        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'page_not_viewed', 'vision', ev.document_id, ev.unit_id)
-    unit_rev, expected_rev = str(_unit_field(unit, 'version_id', '') or _unit_field(unit, 'revision_id', '')), revision_id or ev.revision_id
-    if expected_rev and unit_rev and expected_rev != unit_rev:
-        return VisionEvidence(ev.page, ev.revision_id, None, ev.quote, False, 'revision_mismatch', 'vision', ev.document_id, ev.unit_id)
-    rev, doc_id = unit_rev or expected_rev, ev.document_id or str(_unit_field(unit, 'document_id', ''))
-    uid, text = ev.unit_id or str(_unit_field(unit, 'id', '') or _unit_field(unit, 'unit_id', '')), str(_unit_field(unit, 'text', '') or '')
+    if unit is None: return _fail('page_not_viewed')
+    uid0, doc_id0, unit_rev, text, _ = _unit_meta(unit)
+    expected_rev = revision_id or ev.revision_id
+    if expected_rev and unit_rev and expected_rev != unit_rev: return _fail('revision_mismatch')
+    rev, doc_id, uid = unit_rev or expected_rev, ev.document_id or doc_id0, ev.unit_id or uid0
     if ev.quote and text.strip():
-        if verify_quote(text, ev.quote, min_ratio=min_ratio) is None:
-            return VisionEvidence(ev.page, rev, None, ev.quote, False, 'quote_not_found', 'vision', doc_id, uid)
+        if verify_quote(text, ev.quote, min_ratio=min_ratio) is None: return _fail('quote_not_found', rev, doc_id, uid)
         return VisionEvidence(ev.page, rev, _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio), ev.quote, True, 'verified_native_text', 'vision', doc_id, uid)
-    if not _has_visual_unit(unit) and not text.strip():
-        return VisionEvidence(ev.page, rev, None, ev.quote, False, 'no_visual_evidence', 'vision', doc_id, uid)
+    if not _has_visual_unit(unit) and not text.strip(): return _fail('no_visual_evidence', rev, doc_id, uid)
     final_box = _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio)
     return VisionEvidence(ev.page, rev, final_box, ev.quote, True, 'verified_vision_bbox' if final_box else 'verified_vision_page', 'vision', doc_id, uid)
 
@@ -576,14 +587,10 @@ def _apply_text_match(ev, source, min_ratio, fallback=''):
     if m is None: return
     ev.verified, ev.locator, ev.unit_id = True, m.locator or ev.locator, m.unit_id or ev.unit_id
     if isinstance(source, str): return
-    u = next((x for x in source if str(_unit_field(x, 'id') or _unit_field(x, 'unit_id')) == m.unit_id), None)
+    u = next((x for x in source if _unit_meta(x)[0] == m.unit_id), None)
     if u is None: return
-    if ev.page is None:
-        p_u = _unit_field(u, 'page', _unit_field(u, 'number', None))
-        if isinstance(p_u, int) and p_u > 0: ev.page = p_u
-    if words := _unit_field(u, 'words', None):
-        if (grounded := locate_quote_bbox(words, ev.quote, fallback=fallback, hint_bbox=ev.bounding_box, min_ratio=min_ratio)) is not None:
-            ev.bounding_box = grounded
+    if ev.page is None and isinstance((p_u := _unit_meta(u)[4]), int) and p_u > 0: ev.page = p_u
+    ev.bounding_box = _ground_unit_bbox(u, ev.quote, ev.bounding_box, fallback, min_ratio)
 
 # %% #adf566f1
 def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_ratio, rationale='', citations=(), fallback=''):
@@ -657,9 +664,14 @@ def verify_sources(
             ve = verify_vision_evidence(dict(page=page, quote=q, bbox=s.get('bbox') or s.get('bounding_box'),
                 document_id=str(s.get('document_id') or ''), unit_id=str(s.get('unit_id') or ''),
                 revision_id=str(s.get('revision_id') or revision_id)), units, revision_id=revision_id, min_ratio=min_ratio)
-            if ve.verified: kept.append(dict(s, page=ve.page, unit_id=ve.unit_id or s.get('unit_id', ''), document_id=ve.document_id or s.get('document_id', ''), verified=True))
+            if ve.verified:
+                u = _find_viewed_unit(units, ve.page, ve.document_id)
+                kept.append(dict(s, page=ve.page, unit_id=ve.unit_id or s.get('unit_id', ''), document_id=ve.document_id or s.get('document_id', ''),
+                    verified=True, **({'is_scan': True} if u is not None and _is_scan_unit(u) else {})))
             else: rejected.append(s)
         elif q and (m := locate_quote(units, q, locator=loc, min_ratio=min_ratio)) is not None:
-            kept.append(dict(s, locator=m.locator or loc, unit_id=m.unit_id or s.get('unit_id', ''), verified=True))
+            u = next((x for x in units if _unit_meta(x)[0] == m.unit_id), None)
+            kept.append(dict(s, locator=m.locator or loc, unit_id=m.unit_id or s.get('unit_id', ''),
+                verified=True, **({'is_scan': True} if u is not None and _is_scan_unit(u) else {})))
         else: rejected.append(s)
     return kept, rejected
