@@ -179,7 +179,8 @@ def to_units(self:Doc, version_id:str|None=None, categories:list[str]|None=None)
     return L(Unit(id=stable_id(self.id, version_id, p.number), document_id=self.id, ordinal=p.number - 1,
         locator='Text' if plain_text else p.locator, text=p.text, filename=self.filename, page=None if plain_text else p.number,
         version_id=version_id, read_status=p.status, heading=p.heading, categories=list(cats),
-        image=p.image, metadata=dict(p.metadata, parser_version=self.metadata.get('parser_version', ''))) for p in self.pages)
+        image=p.image, metadata=dict(p.metadata, parser_version=self.metadata.get('parser_version', ''),
+            **({'tables': list(p.tables)} if p.tables else {}))) for p in self.pages)
 
 # %% #db45ec5d
 @patch(cls_method=True)
@@ -225,15 +226,16 @@ class TreeNode:
     page_end:int|None=None # Last physical page in subtree
     key_items:list[str]=field(default_factory=list) # Subheadings collapsed into this node
     verified:bool=False # True when title/page_start was verified against page content
+    metadata:dict[str,Any]=field(default_factory=dict) # Optional node metadata such as assigned `table_count` and `table_pages`
 
     def to_dict(self)->dict[str,Any]:
         return dict(id=self.id, parent_id=self.parent_id, title=self.title, summary=self.summary, unit_ids=list(self.unit_ids),
             ordinal=self.ordinal, document_id=self.document_id, level=self.level, page_start=self.page_start,
-            page_end=self.page_end, key_items=list(self.key_items), verified=self.verified)
+            page_end=self.page_end, key_items=list(self.key_items), verified=self.verified, **({'metadata': dict(self.metadata)} if self.metadata else {}))
 
     @classmethod
     def from_dict(cls, d:dict[str,Any])->'TreeNode':
         return cls(id=d['id'], parent_id=d.get('parent_id'), title=d['title'], summary=d.get('summary', ''),
             unit_ids=list(d.get('unit_ids') or []), ordinal=int(d.get('ordinal') or 0), document_id=d.get('document_id', ''),
             level=int(d.get('level') or 0), page_start=d.get('page_start'), page_end=d.get('page_end'),
-            key_items=list(d.get('key_items') or []), verified=bool(d.get('verified', False)))
+            key_items=list(d.get('key_items') or []), verified=bool(d.get('verified', False)), metadata=dict(d.get('metadata') or {}))

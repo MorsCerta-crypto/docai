@@ -285,6 +285,9 @@ def _finalize_nodes(root, nodes, umap):
         n.page_start = min((page for page in starts if page is not None), default=None)
         n.page_end = max((page for page in ends if page is not None), default=None)
         if not n.summary or kids: n.summary = _compact_summary(n, kids, umap)
+        t_pages = sorted({umap[uid].page for uid in all_uids if uid in umap and umap[uid].metadata.get('tables') and umap[uid].page is not None})
+        t_count = sum(len(umap[uid].metadata.get('tables') or ()) for uid in all_uids if uid in umap)
+        if t_count: n.metadata.update(table_count=t_count, table_pages=t_pages)
     return ordered
 
 # %% #8c171b95
