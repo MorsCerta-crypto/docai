@@ -32,6 +32,22 @@ from .tree import DocTree, abuild_tree
 from .ground import FieldEvidence, FieldKind, aextract_grounded, check_field_kind, pdf_word_boxes, verify_field_evidence
 
 
+# %% #b4593ced
+def _plain_data(v:Any)->Any:
+    if hasattr(v, 'model_dump'): return v.model_dump()
+    if is_dataclass(v) and not isinstance(v, type): return asdict(v)
+    return [_plain_data(x) for x in v] if isinstance(v, list) else {k: _plain_data(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+def _md_cell(v:Any)->str:
+    if isinstance(v, dict) and 'value' in v and set(v) & {'quote', 'rationale', 'citations', 'confidence'}:
+        v = f"{v['value']} (conf {v['confidence']}/10)" if 'confidence' in v else v['value']
+    elif isinstance(v, list) and all(not isinstance(x, (dict, list)) for x in v): v = ', '.join(map(str, v))
+    return str(v).replace('|', r'\|').replace('\n', ' ')
+
+def _md_table(rows:list[dict])->str:
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    return '| ' + ' | '.join(_md_cell(c) for c in cols) + ' |\n| ' + ' | '.join('---' for _ in cols) + ' |\n' + '\n'.join('| ' + ' | '.join(_md_cell(r.get(c, '')) for c in cols) + ' |' for r in rows)
+
 # %% #2e08fd5d
 @dataclass
 class ExtractionResult:
@@ -45,9 +61,21 @@ class ExtractionResult:
     evidence:dict[str,list[FieldEvidence]]=field(default_factory=dict)
     status:str='completed'
 
-    def _repr_markdown_(self)->str:
-        return f'**ExtractionResult** (`mode={self.mode}`, `status={self.status}`, pages={self.pages_used}, verified_quotes={len(self.quotes)}):\n\n`{self.data!r}`'
-
+# %% #2b419a8b
+@patch
+def _repr_markdown_(self:ExtractionResult)->str:
+    head = f'**ExtractionResult** (`mode={self.mode}`, `status={self.status}`, pages={self.pages_used}, verified_quotes={len(self.quotes)})'
+    plain, parts = _plain_data(self.data), [head]
+    is_tbl = lambda v: isinstance(v, list) and bool(v) and all(isinstance(x, dict) for x in v)
+    if isinstance(plain, dict) and plain:
+        if (scalars := [dict(Field=k, Value=v) for k, v in plain.items() if not is_tbl(v)]): parts.append(_md_table(scalars))
+        parts.extend(f'**{k}**\n\n{_md_table(v)}' for k, v in plain.items() if is_tbl(v))
+    else: parts.append(_md_table(plain) if is_tbl(plain) else f'`{self.data!r}`')
+    if self.quotes: parts.append('**Verified Quotes**\n\n' + _md_table([dict(Locator=q.locator, Quote=q.quote) for q in self.quotes]))
+    if (ev := [dict(Field=k, Kind=e.field_kind, Verified=e.verified, Detail=e.quote or e.rationale or ', '.join(e.citations))
+        for k, items in self.evidence.items() for e in items]):
+        parts.append('**Evidence**\n\n' + _md_table(ev))
+    return '\n\n'.join(parts)
 
 # %% #c66db184
 def field_evidence_schema(

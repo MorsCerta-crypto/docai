@@ -112,24 +112,33 @@ def _tool_schema_for(schema:Any)->tuple|None:
 
 
 # %% #aaea4952
+def _http_status(exc:Exception): return getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+
 def _is_transient_error(exc:Exception)->bool:
     if isinstance(exc, (ValueError, TypeError, KeyError, ImportError, PermissionError, AttributeError)): return False
-    status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+    status = _http_status(exc)
     return not (isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429))
+
+# %% #22cafa47
+def _completion_text(res:Any)->str:
+    if (msg := getattr(res, 'message', None)) is not None: return msg.text
+    return getattr(res, 'text', None) or (res.content if hasattr(res, 'content') else str(res))
 
 async def _invoke_fastllm(model:str, prompt:str, *, schema:Any=None, images:list[bytes]|None=None,
     system:str='', temperature:float|None=None, max_tokens:int|None=None)->Any:
-    try: from fastllm.chat import AsyncChat
+    try:
+        from aidialog.msg_parts import mk_msg
+        from fastllm.acomplete import acomplete
     except ImportError as e: raise ImportError("Install `docai[llm]` (`python-fastllm`) or pass an `llm` callable.") from e
-    chat, tool = AsyncChat(model, sp=system, temp=temperature), _tool_schema_for(schema)
-    if tool is not None:
+    kw = dict(system=system or None, temperature=temperature, max_tokens=max_tokens)
+    if (tool := _tool_schema_for(schema)) is not None:
         try:
-            res = await chat([prompt, *images] if images else prompt, max_tokens=max_tokens, tools=[tool[1]], tool_choice=tool[0])
+            res = await acomplete([mk_msg([prompt, *images] if images else prompt)], model, tools=[tool[1]], tool_choice=tool[0], **kw)
             if (calls := getattr(res, 'tool_calls', None)): return calls[0].arguments
-        except Exception: pass
+        except Exception as exc:
+            if _http_status(exc) in (401, 403): raise
     full = prompt if schema is None else f'{prompt}\n\nRespond ONLY with valid JSON matching this schema:\n{schema_description(schema)}'
-    res = await chat([full, *images] if images else full, max_tokens=max_tokens)
-    return getattr(res, 'text', None) or (res.content if hasattr(res, 'content') else str(res))
+    return _completion_text(await acomplete([mk_msg([full, *images] if images else full)], model, **kw))
 
 # %% #bb85c603
 async def acall_llm(

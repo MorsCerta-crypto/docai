@@ -360,3 +360,31 @@ def test_verify_sources_marks_scan_units():
     units = [dict(id='scan-1', document_id='d1', version_id='rev-1', page=1, text='', image=b'png')]
     kept, rejected = verify_sources([dict(page=1, revision_id='rev-1', bbox=[0.1, 0.1, 0.5, 0.5])], units, mode='vision')
     assert not rejected and kept[0]['unit_id'] == 'scan-1' and kept[0]['is_scan'] is True
+
+
+@pytest.mark.asyncio
+async def test_invoke_fastllm_handles_real_completion_text_and_tool_calls(monkeypatch):
+    from dataclasses import dataclass
+    from aidialog.msg_parts import Completion, Msg, Text, ToolUse
+    import fastllm.acomplete as fa
+    from docai.llm import acall_llm
+
+    @dataclass
+    class _Inv:
+        number: str
+        total: float
+
+    seen = []
+    async def fake_acomplete(msgs, model, **kw):
+        seen.append((model, msgs, kw))
+        if kw.get('tools') and model == 'm-tool':
+            return Completion(model, Msg(role='assistant', content=[ToolUse(id='c1', name='_Inv', arguments=dict(number='RE-1', total=99.5))]))
+        if kw.get('tools') and model == 'm-fallback': return Completion(model, Msg(role='assistant', content=[Text('no tool call')]))
+        if model == 'm-fallback': return Completion(model, Msg(role='assistant', content=[Text('{"number": "RE-2", "total": 42.0}')]))
+        return Completion(model, Msg(role='assistant', content=[Text('plain answer')]))
+
+    monkeypatch.setattr(fa, 'acomplete', fake_acomplete)
+    assert await acall_llm('hello', llm='m-plain') == 'plain answer'
+    assert await acall_llm('read', llm='m-tool', schema=_Inv) == _Inv('RE-1', 99.5)
+    assert seen[-1][2]['tools'] and seen[-1][2]['tool_choice'] == '_Inv'
+    assert await acall_llm('read', llm='m-fallback', schema=_Inv) == _Inv('RE-2', 42.0)
