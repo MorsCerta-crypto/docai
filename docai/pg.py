@@ -319,7 +319,6 @@ def _search_hit(r, query):
     if 'row_id' in r: hit['row_id'] = r['row_id']
     return hit
 
-
 # %% #5d6e4877
 @patch
 async def search(self:PostgresIndexStore, query:str, *, categories:list[str]|None=None, document_id:str|None=None,

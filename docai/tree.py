@@ -104,7 +104,6 @@ async def _toc_batch(doc:Doc, chunk:list[Unit], llm, mode:Mode)->dict:
         res = await acall_llm(f'{_TOC_PROMPT}\n\n{snippet[:14000]}', llm=llm, schema=dict)
     return res if isinstance(res, dict) else {}
 
-
 # %% #4e68f9ee
 async def _detect_toc(doc:Doc, units:list[Unit], llm:str|Callable|None, mode:Mode, toc_pages:int=8, max_toc_pages:int=20)->list[dict]:
     if llm is None or not units: return []
@@ -135,7 +134,6 @@ def _verify_node(n, by_page, window):
                 n.verified = True
                 break
         if n.verified: break
-
 
 # %% #763d62a1
 def verify_tree(
@@ -379,7 +377,6 @@ async def _summarize_node(n:TreeNode, umap, kids, llm, mode, min_units, image_lo
     if not prompt: return
     txt = await acall_llm(prompt, llm=llm, images=imgs)
     if isinstance(txt, str) and txt.strip(): n.summary = norm_ws(txt)[:500]
-
 
 # %% #37640070
 @dataclass

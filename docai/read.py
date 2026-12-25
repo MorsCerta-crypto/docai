@@ -81,7 +81,6 @@ def _archive_entry_issues(info, lim, check_encrypted, check_ooxml_embedded):
         issues.append(f'Embedded or active OOXML part detected: {name}')
     return issues
 
-
 # %% #3964d160
 def inspect_archive(
     content:bytes, # Raw ZIP or OOXML bytes

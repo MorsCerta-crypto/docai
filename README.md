@@ -24,15 +24,6 @@ uv add "docai[mcp]"      # mcpmini MCP server
 Read a document, build a compact PageIndex tree, and query it without embeddings. Switch between `mode="text"` and `mode="vision"` on any call.
 
 ```python
-from docai.core import Doc
-from docai.read import read_doc
-from docai.tree import build_tree
-from docai.search import ask, tree_search
-from docai.ground import verify_quote
-from docai.diff import diff_docs
-```
-
-```python
 doc = Doc.from_pages([
     '## 1. Scope\nSupply and installation of industrial inverters.',
     '## 2. Liquidated Damages\nDelay damages are 0.2% per working day, capped at 5% of net price. See Annex B.',
@@ -41,7 +32,6 @@ doc = Doc.from_pages([
 
 tree = doc.tree()
 ans = doc.ask('What is the liquidated damages cap?', mode='text')
-assert '5%' in ans.text
 tree
 ```
 

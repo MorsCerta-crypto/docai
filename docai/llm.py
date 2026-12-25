@@ -110,7 +110,6 @@ def _tool_schema_for(schema:Any)->tuple|None:
         return sch.get('name') or (sch.get('function') or {}).get('name') or getattr(schema, '__name__', 'extract_result'), sch
     return None
 
-
 # %% #aaea4952
 def _http_status(exc:Exception): return getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
 

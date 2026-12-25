@@ -75,7 +75,6 @@ def _norm_ws_with_map(text:str)->tuple:
         idx_map.pop()
     return ''.join(chars), idx_map
 
-
 # %% #a2014443
 def verify_quote(
     text:str, # Original source text
@@ -467,7 +466,6 @@ def _find_viewed_unit(viewed_units, page_no, document_id=''):
 def _has_visual_unit(unit)->bool:
     meta = _unit_field(unit, 'metadata', {}) or {}
     return bool(_unit_field(unit, 'image', None)) or str(_unit_field(unit, 'read_status', '') or meta.get('render_mode', '')) in ('vision_only', 'vision')
-
 
 # %% #cd852e45
 def _unit_meta(unit)->tuple[str,str,str,str,Any]:

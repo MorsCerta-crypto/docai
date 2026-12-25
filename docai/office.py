@@ -317,7 +317,6 @@ def _check_docx(content):
                     for n in ET.fromstring(data).iter() if n.tag.endswith(('}instrText','}fldSimple')))
                 if re.search(r'(?i)DDE|INCLUDE|IMPORT|LINK\s', instructions): raise ValueError('External document field')
 
-
 # %% #88a466ac
 def docx_to_pdf(content:bytes, *, timeout:float=60)->bytes:
     "Render DOCX with its styles and headers in a fresh, isolated LibreOffice profile."

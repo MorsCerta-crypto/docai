@@ -223,7 +223,6 @@ async def _read_action(idx, act, read_map, read_limit, want_img, read_offsets=No
     imgs = [u['image'] for u in shown if u.get('image')][:6] if want_img else None
     return [_read_chunk(u, off, win) for u in shown], imgs or None
 
-
 # %% #2eca0787
 async def _navigate_action(idx, act, query, categories, document_ids):
     kind = str(act.get('action') or '')
@@ -242,7 +241,6 @@ def _search_result(query, mode, read_map, reasoning, trace, chosen=(), status='c
     if status == 'completed' and not units: status = 'no_match'
     return SearchResult(query=query, mode=mode, units=units, citations=_citations_from_units(units),
         reasoning=reasoning, trace=trace, status=status)
-
 
 # %% #2e6c0a19
 async def _lexical_result(idx, initial, read_limit, want_img, query, mode, trace):
@@ -289,7 +287,6 @@ async def _finish_nav_status(idx, read_map, initial, read_limit, want_img, finis
         status = 'unreadable' if snap.get('total') and not snap.get('readable') else ('no_match' if finished else status)
     return status
 
-
 # %% #e06484dd
 async def _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace, categories, document_ids, initial, on_progress=None):
     read_map, read_offsets, want_img = {}, set(), mode == 'vision'
@@ -308,7 +305,6 @@ async def _navigate_rounds(idx, query, mode, llm, max_rounds, read_limit, trace,
     if on_progress: await maybe_await(on_progress('tree_search', max_rounds, max_rounds))
     status = await _finish_nav_status(idx, read_map, initial, read_limit, want_img, finished)
     return _search_result(query, mode, read_map, reasoning, trace, chosen, status=status)
-
 
 # %% #9bfc3b31
 async def atree_search(

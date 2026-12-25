@@ -110,7 +110,6 @@ async def _select_pages(doc:Doc, schema:Any, *, llm:str|Callable, mode:Mode, tre
     pmap = {p.number: p for p in doc.pages}
     return [pmap[n] for n in dict.fromkeys(nums) if n in pmap]
 
-
 # %% #12512898
 def _split_text(text:str, max_chars:int, overlap:int)->list[str]:
     if max_chars <= 0 or len(text) <= max_chars: return [text]
@@ -148,7 +147,6 @@ def _extraction_prompt(pages, schema, known, instructions, field_kinds=None, tab
     if ctx: prompt += f'\n\nDocument content:\n{ctx}'
     return prompt
 
-
 # %% #75deab32
 def _is_filled(v:Any)->bool:
     if isinstance(v, dict) and 'value' in v: v = v['value']
@@ -163,7 +161,6 @@ def _row_dedup_key(item:Any, row_key:str|None):
 def _merge_lists(prev:list, cur:list, row_key:str|None=None)->list:
     seen = {k for x in prev if (k := _row_dedup_key(x, row_key)) is not None}
     return list(prev) + [it for it in cur if (k := _row_dedup_key(it, row_key)) is None or (k not in seen and not seen.add(k))]
-
 
 # %% #74b04dfb
 def _merge_extracted(prev:Any, cur:Any, *, row_key:str|None=None)->Any:
@@ -202,7 +199,6 @@ def _collect_nested_evidence(obj:Any, ev_units:list, kinds:dict, mode:Mode, revi
 def _table_tail_context(batch:list[Page])->str:
     lines = [ln.strip() for p in batch for ln in (p.text or '').splitlines() if '|' in ln or '\t' in ln]
     return f'header={lines[0][:200]} | last_row={lines[-1][:200]}' if lines else ''
-
 
 # %% #6dec9246
 async def _extract_batches(batches, units, img_map, schema, llm, mode, known, grounded, instructions, kinds,
@@ -264,7 +260,6 @@ async def _resolve_extract_inputs(d, schema, llm, mode, tree, units, document_id
     sources = [Source(document_id=d.id, filename=d.filename, locator=p.locator, page=p.number,
         unit_id=uid_by_page.get(p.number, f'{d.id}:p{p.number}'), version_id=d.version_id, snippet=norm_ws(p.text)[:200]) for p in pages]
     return pages, ev_units, img_map, sources, [p.number for p in pages]
-
 
 # %% #2515cb72
 async def aextract(
@@ -417,7 +412,6 @@ def _split_window_prompt(win, targets, ctx_nums):
     scope = f' Only report start pages within {[p.number for p in targets]}.' if ctx_nums else ''
     return (f'Identify 1-based page numbers where each distinct document starts in this bundle. Separate two distinct documents even when they share the same type (e.g. two invoices with different invoice numbers). Keep attachments with their parent document when they belong to it. Set "uncertain": true for ambiguous boundaries.{scope}\nReply ONLY with JSON: {{"splits": [{{"start_page": 1, "title": "...", "doc_type": "...", "identifier": "...", "uncertain": false}}]}}\n\n{previews}')
 
-
 # %% #61f529c6
 async def _recheck_uncertain_splits(d, by_page, llm, mode, concurrency):
     by_num = {p.number: p for p in d.pages}
@@ -541,7 +535,6 @@ def _parse_page_decision(item, choices):
         is_doc_start=bool(item.get('is_doc_start', False)), doc_type=str(item.get('doc_type') or ''),
         doc_key=str(item.get('doc_key') or ''), status=status)
 
-
 # %% #9328b1e2
 def _parse_page_decisions(raw:Any, targets:list[Page], choices:set[str])->dict[int,PageDecision]:
     allowed = {p.number for p in targets}
@@ -605,7 +598,6 @@ Allowed labels: { {k: descriptions[k] for k in offered} }
     groups = await amap_llm(lambda ch: _req(targets, ch, subset=True), opt_chunks, concurrency=concurrency)
     return await _reconcile_decisions(targets, choices, list(groups), max_options, _req)
 
-
 # %% #8a8b4637
 async def _retry_uncertain_pages(d, decisions, uncertain, descriptions, *, llm, mode, max_options, system_prompt, description, dpi, max_dim, concurrency):
     if not uncertain: return decisions
@@ -617,7 +609,6 @@ async def _retry_uncertain_pages(d, decisions, uncertain, descriptions, *, llm, 
         except Exception: return num, [PageDecision(page=num, certain=False, status='read_error')]
     repls = dict(await amap_llm(_retry, uncertain, concurrency=concurrency))
     return [item for item in decisions if item.page not in repls] + [x for rows in repls.values() for x in rows]
-
 
 # %% #31164fe1
 async def aclassify_pages(
