@@ -33,7 +33,11 @@ jobs:
           UV_INDEX_EASE_URL: https://pypi.ease-ai.de/simple/
         run: |
           if [ -n "$HETZNER_S3_ACCESS_KEY" ] && [ -n "$HETZNER_S3_SECRET_KEY" ]; then
-            uv run --no-project --find-links dist --with solvehetzner --with boto3 \
+            index_args=()
+            if [ -n "$UV_INDEX_EASE_PASSWORD" ]; then
+              index_args=(--index "ease=$UV_INDEX_EASE_URL")
+            fi
+            uv run --no-project --find-links dist "${index_args[@]}" --with solvehetzner --with boto3 \
               python -c "from solvehetzner.ops import publish_wheel; print(publish_wheel('dist', 'ease-pypi', region='fsn1'))"
           else
             echo "::warning::HETZNER_S3_ACCESS_KEY/HETZNER_S3_SECRET_KEY missing; skipping pypi.ease-ai.de publish"
