@@ -388,3 +388,12 @@ async def test_invoke_fastllm_handles_real_completion_text_and_tool_calls(monkey
     assert await acall_llm('read', llm='m-tool', schema=_Inv) == _Inv('RE-1', 99.5)
     assert seen[-1][2]['tools'] and seen[-1][2]['tool_choice'] == '_Inv'
     assert await acall_llm('read', llm='m-fallback', schema=_Inv) == _Inv('RE-2', 42.0)
+
+
+def test_verify_quote_handles_german_eszett_casefold_expansion():
+    from docai.ground import verify_quote
+    raw = 'Gemäß § 5 VOB/B gilt für die Maßnahme eine Frist von 50 Werktagen ohne Ausnahme und Ausschluss nach Straße.'
+    q1 = verify_quote(raw, 'AUSSCHLUSS NACH STRASSE.')
+    assert q1 is not None and q1.matched == 'Ausschluss nach Straße.' and raw[q1.start:q1.end] == 'Ausschluss nach Straße.'
+    q2 = verify_quote(raw, 'Frist von 50 Werktagen ohne Ausnahme und Ausschluss nach Strasse.')
+    assert q2 is not None and raw[q2.start:q2.end] == q2.matched and 'Straße.' in q2.matched
