@@ -43,19 +43,23 @@ def find_fuzzy_span(
     h, n = norm_ws(haystack), norm_ws(needle)
     if not h or not n: return None
     if n in h: return (h.find(n), h.find(n) + len(n))
-    hl, nl = h.casefold(), n.casefold()
-    if nl in hl: return (hl.find(nl), hl.find(nl) + len(nl))
-    win, step = max(len(n), min(len(h), int(len(n) * 1.35))), max(1, len(n) // 8)
-    best, best_pos = 0.0, None
-    for i in range(0, max(1, len(h) - win + 1), step):
-        if (r := difflib.SequenceMatcher(None, hl[i:i+win], nl).ratio()) > best: best, best_pos = r, i
-    if best_pos is None or best < min_ratio:
-        short = nl[:40].strip()
-        return (hl.find(short), hl.find(short) + len(short)) if len(short) >= 12 and short in hl else None
-    i0 = max(0, best_pos - len(n))
-    blocks = difflib.SequenceMatcher(None, hl[i0:best_pos+win+len(n)], nl).get_matching_blocks()
-    b = max(blocks, key=lambda x: x.size) if blocks else None
-    return (i0 + b.a, i0 + b.a + b.size) if b and b.size > 0 else (best_pos, min(len(h), best_pos + len(n)))
+    pairs = [(c, i) for i, ch in enumerate(h) for c in ch.casefold()]
+    hl, cf_map, nl = ''.join(c for c, _ in pairs), [i for _, i in pairs], n.casefold()
+    if nl in hl: s, e = (pos := hl.find(nl)), pos + len(nl)
+    else:
+        win, step = max(len(nl), min(len(hl), int(len(nl) * 1.35))), max(1, len(nl) // 8)
+        best, best_pos = max(((difflib.SequenceMatcher(None, hl[i:i+win], nl).ratio(), i)
+            for i in range(0, max(1, len(hl) - win + 1), step)), default=(0.0, None))
+        if best_pos is None or best < min_ratio:
+            short = nl[:40].strip()
+            if len(short) < 12 or short not in hl: return None
+            s, e = (pos := hl.find(short)), pos + len(short)
+        else:
+            i0 = max(0, best_pos - len(nl))
+            blocks = difflib.SequenceMatcher(None, hl[i0:best_pos+win+len(nl)], nl).get_matching_blocks()
+            b = max(blocks, key=lambda x: x.size) if blocks else None
+            s, e = (i0 + b.a, i0 + b.a + b.size) if b and b.size > 0 else (best_pos, min(len(hl), best_pos + len(nl)))
+    return (cf_map[s], cf_map[e - 1] + 1 if e > s else cf_map[s])
 
 # %% #1d26cfba
 def _norm_ws_with_map(text:str)->tuple:
