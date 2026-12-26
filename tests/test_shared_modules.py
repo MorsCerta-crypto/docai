@@ -397,3 +397,42 @@ def test_verify_quote_handles_german_eszett_casefold_expansion():
     assert q1 is not None and q1.matched == 'Ausschluss nach Straße.' and raw[q1.start:q1.end] == 'Ausschluss nach Straße.'
     q2 = verify_quote(raw, 'Frist von 50 Werktagen ohne Ausnahme und Ausschluss nach Strasse.')
     assert q2 is not None and raw[q2.start:q2.end] == q2.matched and 'Straße.' in q2.matched
+
+
+def test_docx_forms_nested_vertical_units_and_checkboxes():
+    from oxml import Document, w
+    from docai.office import detect_form_fields, fill_form, render_docx
+    W, W14 = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'http://schemas.microsoft.com/office/word/2010/wordml'
+    doc = Document.from_bytes(render_docx('Formular'))
+    body = next(iter(doc.main.xml.elements(w.Body)))
+    body.append_xml(f'''<w:tbl xmlns:w="{W}">
+<w:tr><w:tc><w:p><w:r><w:t>Baumaßnahme</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Neubau Stadthaus</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Umsatz</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Euro</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>Euro</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Ort:</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc><w:tc><w:p/></w:tc></w:tr>
+</w:tbl>'''.encode())
+    body.append_xml(f'<w:tbl xmlns:w="{W}"><w:tr><w:tc><w:p><w:r><w:t>Unternehmensbezeichnung</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>'.encode())
+    body.append_xml(f'''<w:p xmlns:w="{W}"><w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="cb1"/><w:checkBox><w:default w:val="0"/></w:checkBox></w:ffData></w:fldChar></w:r>
+<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>Bieter</w:t></w:r></w:p>'''.encode())
+    body.append_xml(f'''<w:p xmlns:w="{W}" xmlns:w14="{W14}"><w:sdt><w:sdtPr><w:alias w:val="Tariftreue"/><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr>
+<w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt></w:p>'''.encode())
+    body.append_xml(f'<w:p xmlns:w="{W}"><w:r><w:t>☐ Eigenerklärung</w:t></w:r></w:p>'.encode())
+    raw = doc.bytes()
+    plan = detect_form_fields('vvb_test.docx', raw)
+    by_lbl = {f['label']: f for f in plan['fields']}
+    assert 'Baumaßnahme' not in by_lbl
+    assert set(by_lbl) == {'Umsatz', 'Umsatz (2)', 'Ort:', 'Unternehmensbezeichnung', 'Bieter', 'Tariftreue', 'Eigenerklärung'}
+    filled, diffs = fill_form('vvb_test.docx', raw, plan, {
+        by_lbl['Umsatz']['id']: '14.200.000', by_lbl['Umsatz (2)']['id']: '13.400.000 Euro',
+        by_lbl['Ort:']['id']: 'Frankfurt', by_lbl['Unternehmensbezeichnung']['id']: 'RheinMain TGA GmbH',
+        by_lbl['Bieter']['id']: True, by_lbl['Tariftreue']['id']: 'ja', by_lbl['Eigenerklärung']['id']: 'x'})
+    assert len(diffs) == 7
+    out_doc = Document.from_bytes(filled)
+    txt = out_doc.story.text
+    assert 'Neubau Stadthaus' in txt and '14.200.000 Euro' in txt and '13.400.000 Euro' in txt and 'Euro Euro' not in txt
+    assert 'Frankfurt' in txt and 'RheinMain TGA GmbH' in txt and '☒ Eigenerklärung' in txt
+    cb = next(iter(out_doc.main.xml.elements(w.CheckBox)))
+    assert any(c.qname[1] == 'checked' and c.attribute(W, 'val') == '1' for c in cb.children)
+    sdt = next(iter(out_doc.main.xml.elements(w.SdtRun)))
+    assert '☒' in ''.join(t.value or '' for t in sdt.elements(w.Text))

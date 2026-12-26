@@ -372,6 +372,10 @@ def render_pdf(
 FilledForm = tuple[bytes, list[dict]]
 _CONFIRM_RE = re.compile(r'(?i)signature|unterschrift|declaration|erklär|erklaer|price|preis|fee|honorar|cost|kosten|net|brutto')
 _YELLOW_RGB = {'FFFF00', 'FFF2CC', 'FFEB9C'}
+_WNS, _W14NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'http://schemas.microsoft.com/office/word/2010/wordml'
+_UNIT_RE = re.compile(r'(?i)^(?:euro|eur|€|%)\*?$')
+_SKIP_HDR_RE = re.compile(r'(?i)^(angebotsschreiben|eigenerklärung|bezeichnung der|anlagen,|hinweis|vertragsbedingungen|sonstiges|bevollmächtigter|weitere mitglieder|angaben? zu|registereintragungen|ich/wir|ich bin|falls |ab einer|mir/uns|nebenangebot|\d)')
+_TRUTHY_CB = {'1', 'true', 'yes', 'ja', 'x', 'checked', 'on', '☑', '☒'}
 
 def _field_id(target:dict)->str: return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -380,23 +384,72 @@ def _mk_field(label:str, target:dict)->dict[str,Any]:
         explicit_confirmation_required=bool(_CONFIRM_RE.search(label)))
 
 # %% #3b740116
+def _direct(el, cls): return [c for c in el.children if isinstance(c, cls)]
+def _parent_para(el, w):
+    while (el := el.parent) is not None and not isinstance(el, w.Paragraph): pass
+    return el
+def _cell_w(tc, w)->int:
+    pr = next((c for c in tc.children if isinstance(c, w.TableCellProperties)), None)
+    return next((int(v) for c in (pr.children if pr else ()) if c.qname[1] == 'tcW' and (v := c.attribute(_WNS, 'w')) and v.isdigit()), 0)
+def _sdt_checkbox(sdt, w):
+    pr = next((c for c in sdt.children if isinstance(c, w.SdtProperties)), None)
+    return next((c for c in (pr.children if pr else ()) if c.qname[1] == 'checkbox'), None)
+
+def _detect_docx_table_fields(tbl, t_idx:int, w)->list[dict]:
+    grid = [_direct(tr, w.TableCell) for tr in _direct(tbl, w.TableRow)]
+    nested = [[any(isinstance(c, w.Table) for c in tc.children) for tc in row] for row in grid]
+    cbs = [[bool(list(tc.elements(w.CheckBox))) for tc in row] for row in grid]
+    txts = [['' if nested[r][c] else ''.join(t.value or '' for t in tc.elements(w.Text)).strip() for c, tc in enumerate(row)] for r, row in enumerate(grid)]
+    out, unit_ctx, seen = [], {}, set()
+    for r, row in enumerate(grid):
+        nxt, ntx = (grid[r + 1], txts[r + 1]) if r + 1 < len(grid) else ([], [])
+        for c in range(1, len(row)):
+            if (r, c) in seen or nested[r][c] or cbs[r][c]: continue
+            cur, prev, is_u = txts[r][c], txts[r][c - 1], bool(_UNIT_RE.match(txts[r][c]))
+            if not is_u and (cur or 0 < _cell_w(row[c], w) <= 700): continue
+            if is_u and not prev and (ctx := unit_ctx.get(c)) and ctx[1] == r - 1:
+                unit_ctx[c] = (ctx[0], r, ctx[2] + 1)
+                out.append(_mk_field(f'{ctx[0]} ({ctx[2] + 1})', dict(kind='docx_cell', table=t_idx, row=r, col=c)))
+                seen.add((r, c))
+                continue
+            if not prev or nested[r][c - 1] or cbs[r][c - 1] or (not is_u and not prev.endswith(':') and len(nxt) == 1 and ntx[0]): continue
+            if is_u: unit_ctx[c] = (prev, r, 1)
+            out.append(_mk_field(prev, dict(kind='docx_cell', table=t_idx, row=r, col=c)))
+            seen.add((r, c))
+        if len(nxt) != len(row): continue
+        for c, lbl in enumerate(txts[r]):
+            if not lbl or len(lbl) > 120 or lbl.endswith('.') or _UNIT_RE.match(lbl) or _SKIP_HDR_RE.search(lbl): continue
+            if nested[r][c] or cbs[r][c] or (r, c) in seen or (r, c + 1) in seen: continue
+            if ntx[c] or nested[r + 1][c] or cbs[r + 1][c] or 0 < _cell_w(nxt[c], w) <= 700 or (r + 1, c) in seen: continue
+            if len(row) == 1 or any(ntx[j] or nested[r + 1][j] for j in range(len(nxt)) if j != c):
+                out.append(_mk_field(lbl, dict(kind='docx_cell', table=t_idx, row=r + 1, col=c)))
+                seen.add((r + 1, c))
+    return out
+
 def _detect_docx_fields(content:bytes)->list[dict]:
     from oxml import Document, w
-    doc, fields = Document.from_bytes(content), []
-    for idx, sdt in enumerate(doc.main.xml.elements(w.SdtBlock)):
+    xml, fields, sdt_cb_ps = Document.from_bytes(content).main.xml, [], set()
+    for idx, sdt in enumerate([*xml.elements(w.SdtBlock), *xml.elements(w.SdtRun), *xml.elements(w.SdtCell)]):
         vals = [el.val for el in (*sdt.elements(w.SdtAlias), *sdt.elements(w.Tag)) if getattr(el, 'val', None)]
-        if vals: fields.append(_mk_field(vals[0], dict(kind='docx_control', index=idx)))
-    for r_idx, tr in enumerate(doc.main.xml.elements(w.TableRow)):
-        tcs = list(tr.elements(w.TableCell))
-        for c_idx in range(1, len(tcs)):
-            cur = ''.join(t.value or '' for t in tcs[c_idx].elements(w.Text)).strip()
-            prev = ''.join(t.value or '' for t in tcs[c_idx-1].elements(w.Text)).strip()
-            if not cur and prev: fields.append(_mk_field(prev, dict(kind='docx_cell', row=r_idx, col=c_idx)))
-    for p_idx, p in enumerate(doc.main.xml.elements(w.Paragraph)):
+        if _sdt_checkbox(sdt, w) is not None:
+            p = _parent_para(sdt, w)
+            sdt_cb_ps.update([*(q.node_id for q in sdt.elements(w.Paragraph)), *([p.node_id] if p is not None else ())])
+            ptxt = re.sub(r'[☐□☑☒]+', '', ''.join(t.value or '' for t in p.elements(w.Text))).strip() if p is not None else ''
+            fields.append(_mk_field(vals[0] if vals else (ptxt or f'Checkbox {idx+1}'), dict(kind='docx_sdt_checkbox', index=idx)))
+        elif isinstance(sdt, w.SdtBlock) and vals: fields.append(_mk_field(vals[0], dict(kind='docx_control', index=idx)))
+    for idx, cb in enumerate(xml.elements(w.CheckBox)):
+        p = _parent_para(cb, w)
+        lbl = ''.join(t.value or '' for t in p.elements(w.Text)).strip() if p is not None else ''
+        if not lbl and cb.parent is not None:
+            lbl = next((c.attribute(_WNS, 'val') for c in cb.parent.children if c.qname[1] == 'name'), None) or f'Checkbox {idx+1}'
+        fields.append(_mk_field(lbl, dict(kind='docx_checkbox', index=idx)))
+    for t_idx, tbl in enumerate(xml.elements(w.Table)): fields.extend(_detect_docx_table_fields(tbl, t_idx, w))
+    for p_idx, p in enumerate(xml.elements(w.Paragraph)):
         txt = ''.join(t.value or '' for t in p.elements(w.Text)).strip()
         if re.search(r'_{3,}|\.{5,}', txt):
-            lbl = re.sub(r'_{3,}|\.{5,}', '', txt).strip(' :') or f'Paragraph {p_idx+1}'
-            fields.append(_mk_field(lbl, dict(kind='docx_blank', index=p_idx)))
+            fields.append(_mk_field(re.sub(r'_{3,}|\.{5,}', '', txt).strip(' :') or f'Paragraph {p_idx+1}', dict(kind='docx_blank', index=p_idx)))
+        elif ('☐' in txt or '□' in txt) and p.node_id not in sdt_cb_ps and not list(p.elements(w.CheckBox)):
+            fields.append(_mk_field(re.sub(r'[☐□☑☒]+', '', txt).strip(' :') or f'Checkbox {p_idx+1}', dict(kind='docx_glyph_checkbox', index=p_idx)))
     return fields
 
 # %% #067d17f1
@@ -495,23 +548,46 @@ def _set_oxml_text(el, new_text:str):
         target(e.r(e.t(new_text)))
 
 # %% #27be3d1a
+def _cb_bool(val)->bool: return val if isinstance(val, bool) else str(val).strip().casefold() in _TRUTHY_CB
+
+def _set_cb_attr(el, ns:str, checked:bool, names:tuple[str,...])->tuple[str,str]:
+    old_v = next((c.attribute(ns, 'val') for c in el.children if c.qname[1] in names), '0') or '0'
+    v = '1' if checked else '0'
+    for c in el.children:
+        if c.qname[1] in names: c.set_attribute(ns, 'val', v)
+    if not any(c.qname[1] == 'checked' for c in el.children):
+        pfx = 'w' if ns == _WNS else 'w14'
+        el.append_xml(f'<{pfx}:checked xmlns:{pfx}="{ns}" {pfx}:val="{v}"/>'.encode())
+    return old_v, v
+
 def _fill_docx(content:bytes, fmap:dict, values:dict)->FilledForm:
     from oxml import Document, w
     doc = Document.from_bytes(content)
-    sdts = list(doc.main.xml.elements(w.SdtBlock))
-    trs = list(doc.main.xml.elements(w.TableRow))
-    ps = list(doc.main.xml.elements(w.Paragraph))
+    xml = doc.main.xml
+    all_sdts = [*xml.elements(w.SdtBlock), *xml.elements(w.SdtRun), *xml.elements(w.SdtCell)]
+    tbls, trs, ps, cbs = list(xml.elements(w.Table)), list(xml.elements(w.TableRow)), list(xml.elements(w.Paragraph)), list(xml.elements(w.CheckBox))
     changes = []
     for fid, val in (values or {}).items():
         if not (field := fmap.get(fid)): continue
         tgt, new_s, kind = field['target'], str(val), field['target']['kind']
-        if kind == 'docx_control': node = sdts[tgt['index']]
-        elif kind == 'docx_cell': node = list(trs[tgt['row']].elements(w.TableCell))[tgt['col']]
-        elif kind == 'docx_blank': node = ps[tgt['index']]
-        else: continue
-        old_s = ''.join(t.value or '' for t in node.elements(w.Text)).strip()
-        replacement = re.sub(r'_{3,}|\.{5,}', new_s, old_s, count=1) if kind == 'docx_blank' else new_s
-        _set_oxml_text(node, replacement)
+        if kind == 'docx_checkbox': old_s, new_s = _set_cb_attr(cbs[tgt['index']], _WNS, _cb_bool(val), ('checked', 'default'))
+        elif kind == 'docx_sdt_checkbox':
+            sdt, checked = all_sdts[tgt['index']], _cb_bool(val)
+            cb14 = _sdt_checkbox(sdt, w)
+            old_s, new_s = _set_cb_attr(cb14, _W14NS, checked, ('checked',)) if cb14 is not None else ('0', '1' if checked else '0')
+            _set_oxml_text(sdt, '☒' if checked else '☐')
+        else:
+            if kind == 'docx_control': node = all_sdts[tgt['index']]
+            elif kind == 'docx_cell':
+                node = _direct(_direct(tbls[tgt['table']], w.TableRow)[tgt['row']], w.TableCell)[tgt['col']] if 'table' in tgt else _direct(trs[tgt['row']], w.TableCell)[tgt['col']]
+            elif kind in ('docx_blank', 'docx_glyph_checkbox'): node = ps[tgt['index']]
+            else: continue
+            old_s = ''.join(t.value or '' for t in node.elements(w.Text)).strip()
+            if kind == 'docx_blank': repl = re.sub(r'_{3,}|\.{5,}', new_s, old_s, count=1)
+            elif kind == 'docx_glyph_checkbox': repl = re.sub(r'[☐□☑☒]', (new_s := '☒' if _cb_bool(val) else '☐'), old_s, count=1)
+            elif kind == 'docx_cell' and _UNIT_RE.match(old_s) and new_s and not new_s.casefold().endswith(old_s.casefold()): repl = f'{new_s} {old_s}'
+            else: repl = new_s
+            _set_oxml_text(node, repl)
         changes.append(dict(field_id=fid, label=field['label'], old_value=old_s, new_value=new_s))
     return doc.bytes(), changes
 
