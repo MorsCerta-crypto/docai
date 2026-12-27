@@ -36,7 +36,7 @@ tree
 ```
 
 - `[279c1cdb]` **master\_agreement.pdf** (pp. 1-3): 1. Scope: \#\# 1. Scope Supply and installation of industrial inverters. 2. Liquidated Damages: \#\# 2. Liquidated Damages Delay damages are 0.2
-  
+
   - `[f4f5ce42]` **1. Scope** (p. 1): \#\# 1. Scope Supply and installation of industrial inverters.
   - `[c33bc8b1]` **2. Liquidated Damages** (p. 2): \#\# 2. Liquidated Damages Delay damages are 0.2% per working day, capped at 5% of net price. See Annex B.
   - `[f336f3fe]` **Annex B** (p. 3): \#\# Annex B Working days exclude Sundays and public holidays.
