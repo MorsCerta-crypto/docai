@@ -24,20 +24,23 @@ from .read import VisionConfig, prepare_image, render_pages
 
 # %% #af08f401
 _FENCE_RE = re.compile(r'```(?:json)?\s*([\s\S]*?)```', re.I)
+_JSON_START_RE = re.compile(r'[\[{]')
+_JSON_DECODER = json.JSONDecoder()
 
 def extract_json(text:str)->Any:
     "Extract and parse the first JSON object or array from `text`."
     if not isinstance(text, str): return text
     s = text.strip()
     if not s: raise ValueError('Empty LLM response where JSON was expected.')
-    for cand in ([m.group(1).strip() for m in _FENCE_RE.finditer(s)] + [s]):
+    cands = [m.group(1).strip() for m in _FENCE_RE.finditer(s)] + [s]
+    for cand in cands:
         try: return json.loads(cand)
         except json.JSONDecodeError: pass
-    for open_ch, close_ch in (('{', '}'), ('[', ']')):
-        i, j = s.find(open_ch), s.rfind(close_ch)
-        if 0 <= i < j:
-            try: return json.loads(s[i:j+1])
-            except json.JSONDecodeError: pass
+    for cand in cands:
+        pos = 0
+        while (m := _JSON_START_RE.search(cand, pos)):
+            try: return _JSON_DECODER.raw_decode(cand, m.start())[0]
+            except json.JSONDecodeError: pos = m.start() + 1
     raise ValueError(f'Could not parse JSON from response: {s[:200]!r}')
 
 # %% #bce0c9c4

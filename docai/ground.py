@@ -482,10 +482,61 @@ def _unit_meta(unit)->tuple[str,str,str,str,Any]:
 def _is_scan_unit(unit)->bool: return bool(_has_visual_unit(unit) and not str(_unit_field(unit, 'text', '') or '').strip())
 
 # %% #783fd99d
+_TOK_RE = re.compile(r'\w+', re.U)
+
+def _num_tokens(s:str)->list[str]: return [t for t in _TOK_RE.findall(norm_ws(s).casefold()) if any(c.isdigit() for c in t)]
+
+def _nums_in_order(quote:str, matched:str)->bool:
+    it = iter(_num_tokens(matched))
+    return all(t in it for t in _num_tokens(quote))
+
+def _visual_word_rows(words)->list:
+    items = [(t, bx, (bx[1] + bx[3]) * 0.5, bx[3] - bx[1]) for w in (words or ())
+        if (t := norm_ws(str(w.get('text') or ''))) and (bx := normalize_bbox(w.get('box'))) is not None]
+    rows = []
+    for t, bx, ym, h in sorted(items, key=lambda x: (x[2], x[1][0])):
+        if rows and abs(ym - rows[-1][0]) <= max(rows[-1][1], h) * 0.6:
+            rows[-1][1] = max(rows[-1][1], h)
+            rows[-1][2].append(dict(text=t, box=bx))
+        else: rows.append([ym, h, [dict(text=t, box=bx)]])
+    return [sorted(r[2], key=lambda w: w['box'][0]) for r in rows]
+
+def _match_visual_row(rows, quote:str, hint=None):
+    qtoks = _TOK_RE.findall(norm_ws(quote).casefold())
+    if len(qtoks) < 2: return None
+    n_nums = sum(any(c.isdigit() for c in t) for t in qtoks)
+    matches = []
+    for row in rows:
+        flat = [(t, w['box']) for w in row for t in _TOK_RE.findall(w['text'].casefold())]
+        i, hit_toks, hit_boxes = 0, [], []
+        for qt in qtoks:
+            for j in range(i, len(flat)):
+                if flat[j][0] == qt:
+                    hit_toks.append(qt)
+                    hit_boxes.append(flat[j][1])
+                    i = j + 1
+                    break
+        if len(hit_toks) / len(qtoks) < 0.8 or sum(any(c.isdigit() for c in t) for t in hit_toks) != n_nums: continue
+        if (bx := normalize_bbox((min(b[0] for b in hit_boxes), min(b[1] for b in hit_boxes),
+            max(b[2] for b in hit_boxes), max(b[3] for b in hit_boxes)))) is not None: matches.append(bx)
+    if not matches: return None
+    return min(matches, key=lambda b: 0.0 if hint is None else ((b[0]+b[2]-hint[0]-hint[2])*0.5)**2 + ((b[1]+b[3]-hint[1]-hint[3])*0.5)**2)
+
 def _ground_unit_bbox(unit, quote:str, norm_box, fallback:str, min_ratio:float):
     words = _unit_field(unit, 'words', None)
     if not words or not (quote or fallback): return norm_box
     return locate_quote_bbox(words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box
+
+def _verify_native_quote(unit, text:str, quote:str, norm_box, fallback:str, min_ratio:float)->tuple|None:
+    if (m := verify_quote(text, quote, min_ratio=min_ratio)) is not None and (m.exact or _nums_in_order(quote, m.matched)):
+        return (_ground_unit_bbox(unit, quote, norm_box, fallback, min_ratio),)
+    if not (rows := _visual_word_rows(_unit_field(unit, 'words', None))): return None
+    row_words = [w for r in rows for w in r]
+    vtext = '\n'.join(' '.join(w['text'] for w in r) for r in rows)
+    if (m := verify_quote(vtext, quote, min_ratio=min_ratio)) is not None and (m.exact or _nums_in_order(quote, m.matched)):
+        return (locate_quote_bbox(row_words, quote, fallback=fallback, hint_bbox=norm_box, min_ratio=min_ratio) or norm_box,)
+    if (row_box := _match_visual_row(rows, quote, norm_box)) is not None: return (row_box,)
+    return None
 
 # %% #4192ac88
 def verify_vision_evidence(
@@ -509,8 +560,8 @@ def verify_vision_evidence(
     if expected_rev and unit_rev and expected_rev != unit_rev: return _fail('revision_mismatch')
     rev, doc_id, uid = unit_rev or expected_rev, ev.document_id or doc_id0, ev.unit_id or uid0
     if ev.quote and text.strip():
-        if verify_quote(text, ev.quote, min_ratio=min_ratio) is None: return _fail('quote_not_found', rev, doc_id, uid)
-        return VisionEvidence(ev.page, rev, _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio), ev.quote, True, 'verified_native_text', 'vision', doc_id, uid)
+        if not (res := _verify_native_quote(unit, text, ev.quote, norm_box, fallback, min_ratio)): return _fail('quote_not_found', rev, doc_id, uid)
+        return VisionEvidence(ev.page, rev, res[0], ev.quote, True, 'verified_native_text', 'vision', doc_id, uid)
     if not _has_visual_unit(unit) and not text.strip(): return _fail('no_visual_evidence', rev, doc_id, uid)
     final_box = _ground_unit_bbox(unit, ev.quote, norm_box, fallback, min_ratio)
     return VisionEvidence(ev.page, rev, final_box, ev.quote, True, 'verified_vision_bbox' if final_box else 'verified_vision_page', 'vision', doc_id, uid)
@@ -554,6 +605,7 @@ class FieldEvidence:
     document_id:str=''
     revision_id:str=''
     source_mode:str='text'
+    verification_source:str=''
 
     def __post_init__(self):
         check_field_kind(self.field_kind)
@@ -580,14 +632,14 @@ def _parse_ev(item, kind, rationale, citations, revision_id, mode):
     raw_box = next((d[k] for k in ('bounding_box', 'bbox') if d.get(k) is not None), ref.get('bounding_box'))
     ev = FieldEvidence(kind, page, str(d.get('quote') or d.get('source_quote') or '').strip(), False, None,
         rationale, list(citations), str(d.get('locator') or ''), str(d.get('unit_id') or ''),
-        str(d.get('document_id') or ''), str(d.get('revision_id') or d.get('version_id') or revision_id), mode)
+        str(d.get('document_id') or ''), str(d.get('revision_id') or d.get('version_id') or revision_id), mode, str(d.get('verification_source') or ''))
     return ev, raw_box
 
 # %% #73a8d906
 def _apply_text_match(ev, source, min_ratio, fallback=''):
     m = verify_quote(source, ev.quote, min_ratio=min_ratio) if isinstance(source, str) else locate_quote(source, ev.quote, min_ratio=min_ratio)
     if m is None: return
-    ev.verified, ev.locator, ev.unit_id = True, m.locator or ev.locator, m.unit_id or ev.unit_id
+    ev.verified, ev.verification_source, ev.locator, ev.unit_id = True, 'native_text', m.locator or ev.locator, m.unit_id or ev.unit_id
     if isinstance(source, str): return
     u = next((x for x in source if _unit_meta(x)[0] == m.unit_id), None)
     if u is None: return
@@ -606,6 +658,7 @@ def _verify_one_evidence(item, kind, source, viewed_units, revision_id, min_rati
         ev.page, ev.verified, ev.bounding_box = ve.page or ev.page, ve.verified, ve.bbox
         ev.locator, ev.unit_id = ev.locator or f'Page {ev.page}', ve.unit_id or ev.unit_id
         ev.document_id, ev.revision_id = ve.document_id or ev.document_id, ve.revision_id or ev.revision_id
+        if ve.verified: ev.verification_source = 'native_text' if ve.reason == 'verified_native_text' else 'vision_only'
         return ev
     if ev.quote and source: _apply_text_match(ev, source, min_ratio, fallback=fallback)
     if not ev.locator and ev.page: ev.locator = f'Page {ev.page}'
