@@ -319,7 +319,7 @@ async def atree_search(
     read_limit:int=8, # Maximum units read into context
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->SearchResult:
-    "Retrieve relevant original units vectorlessly using outlines, BM25, and dual-mode (`text` or `vision`) LLM reasoning."
+    "Retrieve relevant original units vectorlessly using outlines, BM25, and dual-mode (`text` or `vision`) LLM reasoning. Sync variant: `tree_search`."
     check_mode(mode)
     idx = (await _as_index(target, mode=mode)).restrict(document_ids)
     initial = await _store_bm25(idx, query, categories=categories, document_ids=document_ids, limit=10)
@@ -368,7 +368,7 @@ async def aask(
     read_limit:int=6, # Maximum units passed to answer synthesis
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->Answer:
-    "Answer `question` vectorlessly in `text` or `vision` mode with verifiable source citations."
+    "Answer `question` vectorlessly in `text` or `vision` mode with verifiable source citations. Sync variant: `ask`."
     check_mode(mode)
     sr = await atree_search(target, question, llm=llm, mode=mode, categories=categories,
         document_ids=document_ids, max_rounds=max_rounds, read_limit=read_limit, on_progress=on_progress)

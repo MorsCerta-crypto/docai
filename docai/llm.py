@@ -154,7 +154,7 @@ async def acall_llm(
     retries:int=2, # Retry count on transient errors
     max_tokens:int|None=None, # Optional response token limit
 )->Any:
-    "Call an LLM (callable or `fastllm` model name) with optional structured schema and page images."
+    "Call an LLM (callable or `fastllm` model name) with optional structured schema and page images. Sync variant: `call_llm`."
     if llm is None: raise ValueError('An `llm` callable or model name is required.')
     for attempt in range(max(1, retries + 1)):
         try:

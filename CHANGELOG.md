@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## 1.5.0
+
+- Replaced Poppler (`pdftoppm`, `pdfinfo`, `pdftotext`) with `fastpdfium>=0.0.2` and `xberg.pdf_page_count` for in-process PDF page rendering, page counting, and word bounding-box extraction.
+- Replaced `reportlab` in `render_pdf` with `mdhtml>=0.2.5` (`mdhtml2typst`) and `typst>=0.15`; updated `oxml>=0.1.17`, `mdhtml2docx>=0.1.14`, `oxl>=0.2.5`, and bounded `xberg>=1.5.5,<2`.
+- Fixed PDF AcroForm boolean checkbox filling in `_fill_pdf` (`'/Yes'` / `'/Off'`).
+- Added reusable sample documents under `examples/` and expanded notebook examples and saved outputs across diffs, office/forms, reading, trees, search, review, CLI, and index.
+- Hid duplicate synchronous wrapper definitions from hosted docs via `#| include: false`, keeping the async API definitions with explicit `Sync variant:` pointers.
+
 ## Unreleased
 
 `visual_fields` reads image-only pages through the caller's vision model and returns fields keyed by physical page. Native text and the document revision remain intact. JSON schema descriptions now accept the built-in dictionary and list types.

@@ -18,20 +18,21 @@ classifiers = [
 ]
 dependencies = [
     "fastcore>=2.3.16",
-    "xberg>=1.5.5",
+    "xberg>=1.5.5,<2",
     "pillow>=11",
+    "fastpdfium>=0.0.2",
 ]
 
 [project.optional-dependencies]
 llm = ["python-fastllm>=0.0.105"]
 ocr = ["httpx>=0.28"]
 office = [
-    "oxml>=0.1.7",
-    "mdhtml2docx>=0.1.8",
-    "oxl>=0.2.2",
+    "oxml>=0.1.17",
+    "mdhtml2docx>=0.1.14",
+    "oxl>=0.2.5",
     "defusedxml>=0.7",
 ]
-pdf = ["reportlab>=4", "pypdf>=5"]
+pdf = ["mdhtml>=0.2.5", "typst>=0.15", "pypdf>=5"]
 mcp = ["mcpmini>=0.0.5"]
 postgres = ["asyncpg>=0.30"]
 all = ["docai[llm,ocr,office,pdf,mcp,postgres]"]

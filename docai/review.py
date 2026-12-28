@@ -146,7 +146,7 @@ async def arun_question(
     context:dict|None=None, # Optional project/review context passed to synthesis
     precedence_rules:list|None=None, # Optional confirmed precedence rules for conflicts
 )->ChecklistFinding:
-    "Evaluate one `ChecklistQuestion` in `text` or `vision` mode with grounded citations."
+    "Evaluate one `ChecklistQuestion` in `text` or `vision` mode with grounded citations. Sync variant: `run_question`."
     check_mode(mode)
     qf = ChecklistQuestion.__dataclass_fields__
     q = question if isinstance(question, ChecklistQuestion) else ChecklistQuestion(**{k: v for k, v in question.items() if k in qf})
@@ -189,7 +189,7 @@ async def arun_checklist(
     concurrency:int=4, # Maximum concurrent checklist questions
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->L:
-    "Run a list of checklist questions concurrently in `text` or `vision` mode, skipping `done_ids` on resume."
+    "Run a list of checklist questions concurrently in `text` or `vision` mode, skipping `done_ids` on resume. Sync variant: `run_checklist`."
     check_mode(mode)
     skip = set(done_ids or ())
     todo = [q for q in questions if (q.id if isinstance(q, ChecklistQuestion) else q['id']) not in skip]

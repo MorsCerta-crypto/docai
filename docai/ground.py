@@ -18,8 +18,7 @@ __all__ = ['OCR_WORD_CONFIDENCE', 'FIELD_KINDS', 'FieldKind', 'find_fuzzy_span',
            'verify_field_evidence', 'verify_sources']
 
 # %% #64468859
-import base64, csv, difflib, io, math, re, shutil, subprocess
-import xml.etree.ElementTree as ET
+import base64, csv, difflib, io, math, re
 from statistics import median
 from PIL import Image, ImageOps
 from dataclasses import asdict, dataclass, field
@@ -183,7 +182,7 @@ async def aextract_grounded(
     max_retries:int=2, # Maximum correction retries for unverified quotes
     min_ratio:float=0.65, # Minimum fuzzy match ratio
 )->GroundedResult:
-    "Run structured extraction and verify returned quotes against `source`, retrying unverified quotes."
+    "Run structured extraction and verify returned quotes against `source`, retrying unverified quotes. Sync variant: `extract_grounded`."
     check_mode(mode)
     is_str = isinstance(source, str)
     imgs = images or ([img for u in source if (img := _unit_field(u, 'image', None))][:6] if mode == 'vision' and not is_str else None)
@@ -368,35 +367,42 @@ def normalize_bbox(
 def _clamp_bbox(x0:float, y0:float, x1:float, y1:float)->tuple|None:
     return normalize_bbox((max(0.0, min(1.0, x0)), max(0.0, min(1.0, y0)), max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1))))
 
-def _xml_page_words(pg)->list:
-    try: pw, ph = float(pg.attrib['width']), float(pg.attrib['height'])
-    except (KeyError, ValueError): return []
+def _pdfium_page_words(pg)->list:
+    pw, ph = pg.get_size()
     if pw <= 0 or ph <= 0: return []
-    out = []
-    for wd in pg.iter():
-        if wd.tag.rsplit('}', 1)[-1] != 'word' or not (t := (wd.text or '').strip()): continue
-        try: bx = _clamp_bbox(float(wd.attrib['xMin']) / pw, float(wd.attrib['yMin']) / ph,
-            float(wd.attrib['xMax']) / pw, float(wd.attrib['yMax']) / ph)
-        except (KeyError, ValueError): bx = None
-        if bx is not None: out.append(dict(text=t, box=bx))
-    return out
+    tp = pg.get_textpage()
+    try:
+        text = tp.get_text_range(0, n) if (n := tp.count_chars()) > 0 else ''
+        out, buf, box = [], [], None
+        for i, ch in enumerate(text + ' '):
+            if ch.isspace():
+                if buf and box and (bx := _clamp_bbox(box[0] / pw, (ph - box[3]) / ph, box[2] / pw, (ph - box[1]) / ph)):
+                    out.append(dict(text=''.join(buf), box=bx))
+                buf, box = [], None
+                continue
+            l, b, r, t = tp.get_charbox(i)
+            buf.append(ch)
+            if r > l and t > b: box = (l, b, r, t) if box is None else (min(box[0], l), min(box[1], b), max(box[2], r), max(box[3], t))
+        return out
+    finally: tp.close()
 
 # %% #84c6448e
 def pdf_word_boxes(
     pdf_bytes:bytes, # Raw PDF file bytes
     pages:list[int]|set[int]|None=None, # Optional 1-based page numbers to restrict extraction
 )->dict[int,list]:
-    "Extract normalized `[0, 1]` word bounding boxes per 1-based page from a native PDF via Poppler `pdftotext -bbox`."
+    "Extract normalized `[0, 1]` word bounding boxes per 1-based page from a native PDF via `fastpdfium`."
     raw = bytes(pdf_bytes or b'')
-    if not raw.startswith(b'%PDF-') or not shutil.which('pdftotext'): return {}
+    if not raw.startswith(b'%PDF-'): return {}
     pset = {int(p) for p in pages if int(p) > 0} if pages is not None else None
     if pset is not None and not pset: return {}
-    start = min(pset) if pset else 1
-    cmd = ['pdftotext', '-bbox', *(['-f', str(start), '-l', str(max(pset))] if pset else []), '-', '-']
-    try: root = ET.fromstring(subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True).stdout)
+    from fastpdfium.core import pdfium
+    try: pdf = pdfium.PdfDocument(raw)
     except Exception: return {}
-    xml_pages = (e for e in root.iter() if e.tag.rsplit('}', 1)[-1] == 'page')
-    return {pno: ws for pno, pg in enumerate(xml_pages, start) if (pset is None or pno in pset) and (ws := _xml_page_words(pg))}
+    try:
+        targets = sorted(p for p in pset if p <= len(pdf)) if pset is not None else range(1, len(pdf) + 1)
+        return {pno: ws for pno in targets if (ws := _pdfium_page_words(pdf[pno - 1]))}
+    finally: pdf.close()
 
 # %% #8cb8dbb0
 def visual_page_words(page:VisualPage)->list:

@@ -444,7 +444,7 @@ async def abuild_tree(
     concurrency:int=4, # Parallel summary calls
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->DocTree:
-    "Build a PageIndex `DocTree` in `text` or `vision` mode."
+    "Build a PageIndex `DocTree` in `text` or `vision` mode. Sync variant: `build_tree`."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     units = d.to_units()
@@ -486,7 +486,7 @@ async def abuild_index(
     concurrency:int=4, # Maximum concurrent documents processed
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->DocIndex:
-    "Build a multi-document `DocIndex` in `text` or `vision` mode."
+    "Build a multi-document `DocIndex` in `text` or `vision` mode. Sync variant: `build_index`."
     check_mode(mode)
     done, total = 0, len(docs)
     async def _one(item):

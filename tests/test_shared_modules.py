@@ -217,17 +217,14 @@ def test_detect_xlsx_fields_non_yellow_price_sheet():
 
 
 def test_pdf_acroform_detect_and_fill():
+    from pathlib import Path
     from pypdf import PdfReader
-    from reportlab.pdfgen import canvas
     from docai.office import detect_form_fields, fill_form
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    c.drawString(50, 750, 'Formblatt 124')
-    c.acroForm.textfield(name='company_name', tooltip='Firmenname', x=50, y=700, width=250, height=20)
-    c.save()
-    plan = detect_form_fields('formblatt124.pdf', buf.getvalue())
-    assert len(plan['fields']) == 1 and plan['fields'][0]['label'] == 'Firmenname'
-    filled, diffs = fill_form('formblatt124.pdf', buf.getvalue(), plan, {plan['fields'][0]['id']: 'Ingenieur GmbH'})
+    raw = (Path(__file__).resolve().parent.parent / 'examples' / 'application_form.pdf').read_bytes()
+    plan = detect_form_fields('application_form.pdf', raw)
+    by_name = {f['target']['name']: f for f in plan['fields']}
+    assert 'company_name' in by_name and by_name['company_name']['label'] == 'Firmenname'
+    filled, diffs = fill_form('application_form.pdf', raw, plan, {by_name['company_name']['id']: 'Ingenieur GmbH'})
     assert diffs[0]['new_value'] == 'Ingenieur GmbH'
     assert PdfReader(io.BytesIO(filled)).get_fields()['company_name']['/V'] == 'Ingenieur GmbH'
 

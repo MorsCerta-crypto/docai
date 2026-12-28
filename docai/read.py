@@ -19,7 +19,7 @@ __all__ = ['NamedFile', 'ImageQuality', 'ArchiveLimits', 'ArchiveInspection', 'A
            'is_blank_image', 'aload_page_image', 'clear_doc_parse_cache', 'aread_doc', 'read_doc']
 
 # %% #216ab18e
-import base64, hashlib, inspect, io, logging, math, mimetypes, re, shutil, stat, subprocess, tempfile, zipfile
+import base64, hashlib, inspect, io, logging, math, mimetypes, re, stat, tempfile, zipfile
 from collections import OrderedDict
 from . import __version__
 from dataclasses import asdict, dataclass, field, replace
@@ -381,16 +381,6 @@ def prepare_vision_images(images:list[dict], vision:VisionConfig|Mapping|None)->
             mime_type=mime, render_dpi=min(rdpi, pol.dpi) if rdpi else None))
     return out
 
-# %% #a5eea3c1
-def _page_ranges(pages, max_pages):
-    wanted = sorted(set(pages)) if pages is not None else list(range(1, max_pages + 1))
-    if any(p < 1 for p in wanted): raise ValueError('Physical page numbers must be positive.')
-    ranges = []
-    for number in wanted:
-        if ranges and number == ranges[-1][1] + 1: ranges[-1] = (ranges[-1][0], number)
-        else: ranges.append((number, number))
-    return ranges
-
 # %% #90c6d1ad
 def render_pages(
     pdf_bytes:bytes, # Raw PDF bytes
@@ -401,24 +391,22 @@ def render_pages(
     policy=None, # Optional VisionConfig applied to the original raster
     max_pages:int=100, # Maximum pages to render when `pages` is omitted
 )->dict[int,bytes]:
-    "Render PDF pages to normalized JPEG bytes using Poppler's `pdftoppm`."
+    "Render PDF pages to normalized JPEG bytes using `fastpdfium`."
     if pages is not None and not pages: return {}
     pol = VisionConfig.resolve(policy) if policy is not None else VisionConfig(dpi=dpi, max_width=max_dim, max_height=max_dim)
-    if not shutil.which('pdftoppm'): raise RuntimeError('Poppler `pdftoppm` is required to render PDF pages for vision mode.')
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_p = Path(tmp)
-        pdf_p = tmp_p / 'doc.pdf'
-        pdf_p.write_bytes(pdf_bytes)
-        out = {}
-        for p0, p1 in _page_ranges(pages, max_pages):
-            prefix = tmp_p / f'p_{p0}_{p1}'
-            cmd = ['pdftoppm', '-jpeg', '-r', str(pol.dpi), '-f', str(p0), '-l', str(p1), str(pdf_p), str(prefix)]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0: raise RuntimeError(f'pdftoppm failed: {res.stderr.strip()}')
-            for img_p in sorted(tmp_p.glob(f'p_{p0}_{p1}-*.jpg')):
-                num = int(img_p.stem.rsplit('-', 1)[-1])
-                out[num] = cap_image_bytes(img_p.read_bytes(), pol)[0]
+    from fastpdfium.core import pdfium
+    wanted = sorted(set(pages)) if pages is not None else list(range(1, max_pages + 1))
+    if any(p < 1 for p in wanted): raise ValueError('Physical page numbers must be positive.')
+    pdf = pdfium.PdfDocument(pdf_bytes)
+    try:
+        total, out = len(pdf), {}
+        for num in wanted:
+            if num > total: continue
+            buf = io.BytesIO()
+            pdf[num - 1].preview(dpi=pol.dpi).convert('RGB').save(buf, format='JPEG', quality=88)
+            out[num] = cap_image_bytes(buf.getvalue(), pol)[0]
         return out
+    finally: pdf.close()
 
 # %% #0998934f
 def render_page_image(
@@ -622,14 +610,15 @@ def _guess_mime(filename:str, data:bytes)->str:
 
 # %% #1e22eecf
 def _pdf_page_count(data):
-    if not shutil.which('pdfinfo'): raise RuntimeError('Incomplete PDF import: physical page count requires Poppler pdfinfo.')
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp)/'source.pdf'
-        path.write_bytes(data)
-        res = subprocess.run(['pdfinfo', str(path)], capture_output=True, text=True)
-    match = re.search(r'^Pages:\s+(\d+)\s*$', res.stdout, re.M)
-    if res.returncode or not match: raise RuntimeError(f'Incomplete PDF import: physical page count unavailable. {res.stderr.strip()}')
-    return int(match[1])
+    import xberg
+    try: return int(xberg.pdf_page_count(data))
+    except Exception:
+        from fastpdfium.core import pdfium
+        try:
+            pdf = pdfium.PdfDocument(data)
+            try: return len(pdf)
+            finally: pdf.close()
+        except Exception as exc: raise RuntimeError(f'Incomplete PDF import: physical page count unavailable. {exc}') from exc
 
 # %% #5b56b943
 def _pdf_pages(data, item=None, error=''):
@@ -688,7 +677,7 @@ async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False,
     ocr_cfg = xberg.OcrConfig(enabled=True, backend=ocr_backend, language=[ocr_language]) if (ocr and ocr_backend and ocr_backend != 'none') else None
     pdf_cfg = xberg.PdfConfig(hierarchy=xberg.HierarchyConfig(enabled=True)) if mime == 'application/pdf' else None
     cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=ocr_cfg, pdf_options=pdf_cfg,
-        include_document_structure=bool(mime == 'application/pdf'), force_ocr=bool(ocr_cfg and force_ocr), disable_ocr=ocr_cfg is None)
+        include_document_structure=bool(mime == 'application/pdf'), output_format='plain', force_ocr=bool(ocr_cfg and force_ocr), disable_ocr=ocr_cfg is None)
     item, error = None, ''
     try:
         res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)
@@ -980,7 +969,7 @@ async def aread_doc(
     cache_max_entries:int=32, # Maximum cached documents retained in LRU order
     **kwargs,
 )->Doc:
-    "Read every physical page with optional host document and immutable revision identifiers."
+    "Read every physical page with optional host document and immutable revision identifiers. Sync variant: `read_doc`."
     if use_cache and not isinstance(src, Doc) and kwargs.get('ocr_fn') is None:
         doc = await _aread_doc_cached(src, cache_max_entries, **kwargs)
     else:

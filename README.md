@@ -15,7 +15,7 @@ uv add docai
 # Optional extras:
 uv add "docai[llm]"      # python-fastllm model integration
 uv add "docai[office]"   # oxml + mdhtml2docx (.docx) and oxl (.xlsx)
-uv add "docai[pdf]"      # reportlab PDF rendering utility
+uv add "docai[pdf]"      # mdhtml + typst PDF rendering and pypdf AcroForm support
 uv add "docai[mcp]"      # mcpmini MCP server
 ```
 
@@ -24,22 +24,42 @@ uv add "docai[mcp]"      # mcpmini MCP server
 Read a document, build a compact PageIndex tree, and query it without embeddings. Switch between `mode="text"` and `mode="vision"` on any call.
 
 ```python
-doc = Doc.from_pages([
-    '## 1. Scope\nSupply and installation of industrial inverters.',
-    '## 2. Liquidated Damages\nDelay damages are 0.2% per working day, capped at 5% of net price. See Annex B.',
-    '## Annex B\nWorking days exclude Sundays and public holidays.',
-], filename='master_agreement.pdf')
-
+doc = read_doc('../examples/contract_v1.pdf')
 tree = doc.tree()
-ans = doc.ask('What is the liquidated damages cap?', mode='text')
 tree
 ```
 
-- `[279c1cdb]` **master\_agreement.pdf** (pp. 1-3): 1. Scope: \#\# 1. Scope Supply and installation of industrial inverters. 2. Liquidated Damages: \#\# 2. Liquidated Damages Delay damages are 0.2
+- `[d7ea7de4]` **contract\_v1.pdf** (pp. 1-3): Master Services Agreement — Cloud Migration: Topics: 1. Scope of Services; 2. Fees and Payment Terms 3. Term and Termination: Topics: 4. Lia
 
-  - `[f4f5ce42]` **1. Scope** (p. 1): \#\# 1. Scope Supply and installation of industrial inverters.
-  - `[c33bc8b1]` **2. Liquidated Damages** (p. 2): \#\# 2. Liquidated Damages Delay damages are 0.2% per working day, capped at 5% of net price. See Annex B.
-  - `[f336f3fe]` **Annex B** (p. 3): \#\# Annex B Working days exclude Sundays and public holidays.
+  - `[5647e745]` **Master Services Agreement — Cloud Migration** (pp. 1-3): Topics: 1. Scope of Services; 2. Fees and Payment Terms 3. Term and Termination: Topics: 4. Liability and Warranty 3. Term and Termination T
+
+    - `[8ee28e78]` **3. Term and Termination** (p. 2): Topics: 4. Liability and Warranty 3. Term and Termination This Agreement commences on the Effective Date and runs for an initial term of 12
+    - `[01f768d0]` **5. Precedence and Annexes** (p. 3): 5. Precedence and Annexes In the event of conflict between contract documents, the following order of precedence applies: 1. Order Form and
+
+```python
+ans = doc.ask('What are the payment terms and liability cap?', mode='text')
+ans
+```
+
+\[Page 1\] Master Services Agreement — Cloud Migration Agreement No.: MSA-2026-014 Parties: Northwind Digital GmbH ("Client") and Alpine Cloud Systems AG ("Provider") Effective Date: 2026-03-01 1. Scope of Services Provider shall deliver cloud architecture advisory, workload migration, and handover training as
+
+\[Page 2\] 3. Term and Termination This Agreement commences on the Effective Date and runs for an initial term of 12 months. Either party may terminate this Agreement for convenience with 30 days' prior written notice. 4. Liability and Warranty Aggregate liability under this Agreement shall not exceed 100% of
+
+\[Page 3\] 5. Precedence and Annexes In the event of conflict between contract documents, the following order of precedence applies: 1. Order Form and Fee Schedule (Annex A) 2. Master Services Agreement 3. Technical Specification (Annex B) 4. General Terms and Conditions Applicable annexes: Annex A: Order Form
+
+**Sources (`mode=text`, `status=completed`):**
+
+- `contract_v1.pdf` (Page 1)
+- `contract_v1.pdf` (Page 2)
+- `contract_v1.pdf` (Page 3)
+
+Compare two contract revisions directly with `doc.diff`:
+
+```python
+doc.diff(read_doc('../examples/contract_v2.pdf'))
+```
+
+**DocumentDiff** (`changed=True`): 9 line(s) added, 8 line(s) removed (7 change region(s)).
 
 Pass `mode="vision"` with a multimodal `llm` (either a `python-fastllm` model name or any sync/async callable) to inspect rendered PDF page images directly:
 

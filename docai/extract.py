@@ -281,7 +281,7 @@ async def aextract(
     row_key:str|None=None, # Optional domain key field for deduplicating repeated table rows across batches
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->ExtractionResult:
-    "Extract `schema` from `doc` in `text` or `vision` mode, accepting pre-selected `asearch_units` hits."
+    "Extract `schema` from `doc` in `text` or `vision` mode, accepting pre-selected `asearch_units` hits. Sync variant: `extract`."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if units is not None and not units:
@@ -353,7 +353,7 @@ async def aclassify(
     max_options:int=30, # Chunk larger label lists into subsets before reconciliation
     concurrency:int=4, # Maximum concurrent label-subset calls
 )->Classification:
-    "Classify `doc` into one of `labels` with rationale and multi-quote evidence, scaling past `max_options` labels."
+    "Classify `doc` into one of `labels` with rationale and multi-quote evidence, scaling past `max_options` labels. Sync variant: `classify`."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     pages, opts = list(d.pages[:max(1, sample_pages)]), list(labels)
@@ -439,7 +439,7 @@ async def asplit_doc(
     concurrency:int=4, # Maximum concurrent batch calls
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->L:
-    "Split a multi-document bundle into separate `Doc` objects with `doc_type`, `identifier`, and `uncertain` metadata."
+    "Split a multi-document bundle into separate `Doc` objects with `doc_type`, `identifier`, and `uncertain` metadata. Sync variant: `split_doc`."
     check_mode(mode)
     d = await aread_doc(doc, mode=mode)
     if d.n_pages <= 1: return L([d])
@@ -626,7 +626,7 @@ async def aclassify_pages(
     concurrency:int=4, # Maximum concurrent batch and retry calls
     on_progress:Callable|None=None, # Optional progress callback `(step, done, total)`
 )->PageClassification:
-    "Classify pages concurrently in batches with neighbor retries and group contiguous sections in `text` or `vision` mode."
+    "Classify pages concurrently in batches with neighbor retries and group contiguous sections in `text` or `vision` mode. Sync variant: `classify_pages`."
     check_mode(mode)
     d = doc if isinstance(doc, Doc) else await aread_doc(doc, mode=mode, dpi=dpi, max_dim=max_dim)
     if not d.pages: return [], [], []

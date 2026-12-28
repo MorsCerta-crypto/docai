@@ -1,10 +1,10 @@
-"""Render Word (`.docx`) via `oxml`/`mdhtml2docx`, Excel (`.xlsx`) via `oxl`, PDF via `reportlab`, and safely detect/fill OOXML forms.
+"""Render Word (`.docx`) via `oxml`/`mdhtml2docx`, Excel (`.xlsx`) via `oxl`, PDF via `mdhtml`/`typst`, and safely detect/fill OOXML forms.
 
 # Office Rendering & Forms
 
-> Render Word (`.docx`) via `oxml`/`mdhtml2docx`, Excel (`.xlsx`) via `oxl`, PDF via `reportlab`, and safely detect/fill OOXML forms.
+> Render Word (`.docx`) via `oxml`/`mdhtml2docx`, Excel (`.xlsx`) via `oxl`, PDF via `mdhtml`/`typst`, and safely detect/fill OOXML forms.
 
-`docai.office` replaces legacy `python-docx` and `openpyxl` stacks with Rust-backed `oxml` + `mdhtml2docx` for Word and preservation-first `oxl` for Excel, while keeping `render_pdf` (`reportlab`) as a lightweight utility.
+`docai.office` replaces legacy `python-docx`, `openpyxl`, and `reportlab` stacks with Rust-backed `oxml` + `mdhtml2docx` for Word, preservation-first `oxl` for Excel, and `mdhtml` + `typst` for A4 PDF rendering.
 
 Docs: https://MorsCerta-crypto.github.io/docai/office.md"""
 
@@ -152,14 +152,13 @@ def render_docx(
     include_open_items:bool=False, # Render `open_items` section into the document?
 )->bytes:
     "Render Markdown or a structured document bundle to `.docx` bytes via `mdhtml2docx` and `oxml`."
-    from mdhtml import md2mdhtml
+    from mdhtml import parse_md
     from mdhtml2docx import mdhtml2docx
     from oxml import Document
     md_text = _bundle_to_markdown(src, lang=lang, labels=labels, include_open_items=include_open_items)
-    html = md2mdhtml(md_text)
     with tempfile.TemporaryDirectory() as tmp:
         out_p = Path(tmp) / 'out.docx'
-        mdhtml2docx(html, out_p)
+        mdhtml2docx(parse_md(md_text), out_p)
         raw = out_p.read_bytes()
     doc_title = title or (src.get('title') if isinstance(src, dict) else None)
     if doc_title:
@@ -167,21 +166,6 @@ def render_docx(
         doc.properties['title'] = str(doc_title)
         return doc.bytes()
     return raw
-
-# %% #fe9b8fc3
-def _col_letter(n:int)->str:
-    out = ''
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        out = chr(65 + rem) + out
-    return out
-
-# %% #a65fa2d4
-def _col_index(col:int|str)->int:
-    if isinstance(col, int): return col
-    idx = 0
-    for ch in str(col).strip().upper(): idx = idx * 26 + (ord(ch) - 64)
-    return idx
 
 # %% #bc508234
 def render_xlsx(
@@ -192,7 +176,7 @@ def render_xlsx(
     recalculate:bool=False, # Evaluate formulas in-process and cache `<v>` results before serializing
 )->bytes:
     "Deterministically render a `{sheet_name: rows}` mapping to `.xlsx` bytes via `oxl`."
-    from oxl import Workbook, e
+    from oxl import Workbook, column_index_from_string, e, get_column_letter
     safe = [(k, re.sub(r'[:\\/?*\[\]]', '_', str(k))[:31] or f'Sheet{i}', list(v or [])) for i, (k, v) in enumerate(tables.items(), 1)]
     wb = Workbook.new()
     if not safe: return wb.to_bytes()
@@ -201,102 +185,15 @@ def render_xlsx(
     for orig, name, rows in safe:
         sh = wb[name]
         if rows and (ncols := max(len(r) for r in rows)):
-            sh[f'A1:{_col_letter(ncols)}{len(rows)}'] = [list(r) + [None] * (ncols - len(r)) for r in rows]
+            sh[f'A1:{get_column_letter(ncols)}{len(rows)}'] = [list(r) + [None] * (ncols - len(r)) for r in rows]
         for ref, expr in ((formulas or {}).get(orig) or (formulas or {}).get(name) or {}).items():
             sh[ref] = expr if str(expr).startswith('=') else f'={expr}'
         if widths := ((col_widths or {}).get(orig) or (col_widths or {}).get(name)):
-            ordered = sorted(widths.items(), key=lambda kv: _col_index(kv[0]))
-            cols_xml = [e.col(min=(i := _col_index(c)), max=i, width=float(w), customWidth=True) for c, w in ordered]
+            ordered = sorted(((c if isinstance(c, int) else column_index_from_string(str(c).strip().upper()), w) for c, w in widths.items()))
+            cols_xml = [e.col(min=i, max=i, width=float(w), customWidth=True) for i, w in ordered]
             if cols_xml: sh.xml(e.cols(*cols_xml))
     if recalculate: wb.recalculate()
     return wb.to_bytes()
-
-# %% #4c9ad49d
-def _pdf_inline(text:str)->str:
-    from xml.sax.saxutils import escape
-    txt = escape(text)
-    txt = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'\1 (\2)', txt)
-    txt = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', txt)
-    txt = re.sub(r'~~(.+?)~~', r'<strike>\1</strike>', txt)
-    return re.sub(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)', r'<i>\1</i>', txt)
-
-# %% #96a9bd80
-def _pdf_font()->str:
-    import reportlab
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.pdfmetrics import registerFontFamily
-    from reportlab.pdfbase.ttfonts import TTFont
-    reg = pdfmetrics.getRegisteredFontNames()
-    if 'Vera' in reg: return 'Vera'
-    fdir = Path(reportlab.__file__).parent / 'fonts'
-    faces = [('Vera', 'Vera.ttf'), ('VeraBd', 'VeraBd.ttf'), ('VeraIt', 'VeraIt.ttf'), ('VeraBI', 'VeraBI.ttf')]
-    if all((fdir / fn).is_file() for _, fn in faces):
-        for name, fn in faces: pdfmetrics.registerFont(TTFont(name, str(fdir / fn)))
-        registerFontFamily('Vera', normal='Vera', bold='VeraBd', italic='VeraIt', boldItalic='VeraBI')
-        return 'Vera'
-    if 'DejaVuSans' in reg: return 'DejaVuSans'
-    for path in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/Library/Fonts/DejaVuSans.ttf'):
-        if Path(path).is_file():
-            pdfmetrics.registerFont(TTFont('DejaVuSans', path))
-            return 'DejaVuSans'
-    return 'Helvetica'
-
-# %% #a2f03595
-def _pdf_styles():
-    from reportlab.lib.styles import getSampleStyleSheet
-    styles, font = getSampleStyleSheet(), _pdf_font()
-    bold = 'VeraBd' if font == 'Vera' else font
-    for name, st in styles.byName.items(): st.fontName = bold if name == 'Title' or name.startswith('Heading') else font
-    styles['Normal'].fontSize, styles['Normal'].leading, styles['Normal'].spaceAfter = 10, 14, 6
-    return styles
-
-# %% #5f3fdfd0
-def _pdf_table(lines, start, styles, width):
-    from reportlab.lib import colors
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import Paragraph, Table, TableStyle
-    i, raw_rows = start, []
-    while i < len(lines) and '|' in lines[i]:
-        cols = [c.strip() for c in lines[i].strip().strip('|').split('|')]
-        if not all(re.match(r'^[:\- ]+$', c) for c in cols if c): raw_rows.append(cols)
-        i += 1
-    if not raw_rows: return None, i
-    ncols = max(len(r) for r in raw_rows)
-    cell_st = ParagraphStyle('TableCell', parent=styles['Normal'], fontSize=9, leading=11, spaceAfter=0)
-    rows = [[Paragraph(_pdf_inline(c), cell_st) for c in r + [''] * (ncols - len(r))] for r in raw_rows]
-    weights = [max(4, min(48, max(len(re.sub(r'\*\*|~~|\*', '', r[j])) for r in raw_rows if j < len(r)))) for j in range(ncols)]
-    t = Table(rows, colWidths=[width * w / sum(weights) for w in weights], repeatRows=1, hAlign='LEFT')
-    t.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#E8EEF5')),
-        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#B8C6D6')), ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
-        ('LEFTPADDING', (0, 0), (-1, -1), 4), ('RIGHTPADDING', (0, 0), (-1, -1), 4)]))
-    return t, i
-
-# %% #6b7f22b3
-def _pdf_paragraph(line, styles, first):
-    from reportlab.platypus import Paragraph
-    if m := re.match(r'^(#{1,3})\s+(.*)$', line):
-        lvl = len(m.group(1))
-        st = styles['Title' if lvl == 1 and first else f'Heading{min(lvl, 3)}']
-        return Paragraph(_pdf_inline(m.group(2)), st)
-    line = re.sub(r'^>\s*', '', line)
-    return Paragraph(_pdf_inline(re.sub(r'^\s*[-*]\s+', '• ', line)), styles['Normal'])
-
-# %% #30c508bc
-_PDF_IMG_RE = re.compile(r'^!\[([^\]]*)\]\((<[^>]+>|[^)]+)\)\s*$')
-
-def _pdf_image(line, styles, width, max_h=340):
-    from reportlab.lib.utils import ImageReader
-    from reportlab.platypus import Image, KeepTogether, Paragraph, Spacer
-    if not (m := _PDF_IMG_RE.match(line.strip())): return None
-    p = Path(m.group(2).strip().strip('<>')).expanduser()
-    if not p.is_file(): return None
-    try: iw, ih = ImageReader(str(p)).getSize()
-    except Exception: return None
-    scale = min(1.0, width / iw, max_h / ih) if iw and ih else 1.0
-    items = [Image(str(p), width=iw * scale, height=ih * scale, hAlign='LEFT'), Spacer(1, 4)]
-    if alt := m.group(1).strip(): items.append(Paragraph(f'<i>{_pdf_inline(alt)}</i>', styles['Normal']))
-    return KeepTogether(items)
 
 # %% #43f093b7
 def _check_docx(content):
@@ -338,6 +235,29 @@ def docx_to_pdf(content:bytes, *, timeout:float=60)->bytes:
         return pdf
 
 
+# %% #d94ce1ad
+_PDF_IMG_RE = re.compile(r'!\[([^\]]*)\]\((<[^>]+>|[^)]+)\)')
+_PDF_PB_RE = re.compile(r'(?:\f|<!--\s*pagebreak\s*-->)')
+_PDF_PRELUDE = """#set page(paper: "a4", margin: (x: 20mm, y: 18mm))
+#set text(size: 10pt)
+#set par(leading: 0.65em)
+#set table(inset: (x: 5pt, y: 4pt), stroke: 0.4pt + rgb("#B8C6D6"), align: top, fill: (_, y) => if y == 0 { rgb("#E8EEF5") })
+#show table.cell.where(y: 0): strong
+#set figure(numbering: none)
+#show figure.caption: it => emph(it.body)
+"""
+
+def _prep_pdf_md(md:str)->str:
+    md = md.replace('\r\n', '\n')
+    def _img(m):
+        alt, raw = m.group(1).strip(), m.group(2).strip().strip('<>')
+        p = Path(raw).expanduser()
+        if p.is_file(): return f'![{alt}](<{p.resolve()}>)'
+        return f'*{alt}*' if alt else ''
+    md = _PDF_IMG_RE.sub(_img, md)
+    parts = [p.strip() for p in _PDF_PB_RE.split(md)]
+    return '\n\n```{=typst}\n#pagebreak()\n```\n\n'.join(p for p in parts if p)
+
 # %% #04e1b386
 def render_pdf(
     src:str|dict, # Markdown string or structured bundle dict `{title, sections, ...}`
@@ -347,26 +267,13 @@ def render_pdf(
     labels:dict|None=None, # Optional label overrides
     include_open_items:bool=False, # Render `open_items` section into the document?
 )->bytes:
-    "Render Markdown or a structured bundle to A4 PDF bytes via ReportLab (`docai[pdf]`)."
-    from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import PageBreak, SimpleDocTemplate, Spacer
-    styles = _pdf_styles()
-    doc_title = title or (src.get('title') if isinstance(src, dict) else 'Document') or 'Document'
-    raw_md = _bundle_to_markdown(src, lang=lang, labels=labels, include_open_items=include_open_items).replace('\r\n', '\n').replace('\f', '\n<!-- pagebreak -->\n')
-    lines, story, i = raw_md.split('\n'), [], 0
-    while i < len(lines):
-        line = lines[i].rstrip()
-        if '|' in line and i + 1 < len(lines) and re.match(r'^\s*\|?[\s:|-]+\|?\s*$', lines[i+1]):
-            table, i = _pdf_table(lines, i, styles, A4[0] - 112)
-            if table is not None: story.extend([table, Spacer(1, 8)])
-            continue
-        if line.strip() == '<!-- pagebreak -->':
-            if story and not isinstance(story[-1], PageBreak): story.append(PageBreak())
-        elif line.strip(): story.append(_pdf_image(line, styles, A4[0] - 112) or _pdf_paragraph(line, styles, not story))
-        i += 1
-    buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=A4, leftMargin=56, rightMargin=56, topMargin=50, bottomMargin=50, title=str(doc_title)).build(story)
-    return buf.getvalue()
+    "Render Markdown or a structured bundle to A4 PDF bytes via `mdhtml` and `typst` (`docai[pdf]`)."
+    import mdhtml, typst
+    doc_title = str(title or (src.get('title') if isinstance(src, dict) else 'Document') or 'Document')
+    raw_md = _prep_pdf_md(_bundle_to_markdown(src, lang=lang, labels=labels, include_open_items=include_open_items))
+    esc_title = doc_title.replace('\\', '\\\\').replace('"', '\\"')
+    typ = mdhtml.mdhtml2typst(mdhtml.parse_md(raw_md, implicit_figures=True), prelude=f'{_PDF_PRELUDE}#set document(title: "{esc_title}")\n')
+    return typst.compile(typ.encode('utf-8'), root='/')
 
 # %% #fd6c58f2
 FilledForm = tuple[bytes, list[dict]]
@@ -620,8 +527,9 @@ def _fill_pdf(content:bytes, fmap:dict, values:dict)->FilledForm:
         if not field or field['target'].get('kind') != 'pdf_field': continue
         name = field['target']['name']
         old_v = existing.get(name, {}).get('/V')
-        to_set[name] = str(val)
-        changes.append(dict(field_id=fid, label=field['label'], old_value='' if old_v is None else str(old_v), new_value=str(val)))
+        rendered = ('/Yes' if val else '/Off') if isinstance(val, bool) and field['target'].get('field_type') == '/Btn' else str(val)
+        to_set[name] = rendered
+        changes.append(dict(field_id=fid, label=field['label'], old_value='' if old_v is None else str(old_v), new_value=rendered))
     if to_set:
         for page in writer.pages: writer.update_page_form_field_values(page, to_set)
     buf = io.BytesIO()
