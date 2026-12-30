@@ -17,25 +17,25 @@ classifiers = [
     "Topic :: Text Processing :: Indexing",
 ]
 dependencies = [
-    "fastcore>=2.3.16",
+    "fastcore>=2.3.47",
     "xberg>=1.5.5,<2",
     "pillow>=11",
     "fastpdfium>=0.0.2",
 ]
 
 [project.optional-dependencies]
-llm = ["python-fastllm>=0.0.105"]
+llm = ["python-fastllm>=0.0.111"]
 office = [
-    "oxml>=0.1.17",
-    "mdhtml2docx>=0.1.14",
+    "oxml>=0.1.18",
+    "mdhtml2docx>=0.1.15",
     "oxl>=0.2.5",
     "defusedxml>=0.7",
 ]
-pdf = ["mdhtml>=0.2.5", "typst>=0.15", "pypdf>=5"]
-mcp = ["mcpmini>=0.0.5"]
+pdf = ["mdhtml>=0.3.2", "typst>=0.15", "pypdf>=5"]
+mcp = ["mcpmini>=0.0.12"]
 postgres = ["asyncpg>=0.30"]
 all = ["docai[llm,office,pdf,mcp,postgres]"]
-dev = ["fastship>=0.1.49", "fastaistyle>=0.0.25", "pycachy>=0.0.25", "pydantic>=2", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
+dev = ["fastship>=0.1.54", "fastaistyle>=0.0.36", "pycachy>=0.0.27", "pydantic>=2", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
 
 [project.urls]
 Homepage = "https://github.com/MorsCerta-crypto/docai"
