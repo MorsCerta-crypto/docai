@@ -7,27 +7,15 @@ from docai.read import ArchiveError, ArchiveLimits, aread_doc, expand_container,
 
 
 @pytest.mark.asyncio
-async def test_selective_per_page_ocr_only_calls_unreadable_pages(monkeypatch):
-    p1 = Page(1, 'This is a long, cleanly readable native text page with plenty of legal terms and numbers.')
-    native = Doc(id='d1', filename='mix.pdf', pages=[p1, Page(2, '   ')])
-    async def fake_xberg(data, fname, mime, **kw): return native
-    monkeypatch.setattr('docai.read._read_via_xberg', fake_xberg)
-    called_pages = []
-    async def fake_ocr(data, mime, pages=None):
-        called_pages.append(pages)
-        return {1: 'Recovered scanned page 2'}
-    out = await aread_doc(b'%PDF-1.4 mock', filename='mix.pdf', ocr_fn=fake_ocr)
-    assert called_pages == [[1]]
-    assert out.pages[0].text.startswith('This is a long')
-    assert out.pages[1].text == 'Recovered scanned page 2'
-    assert out.metadata['ocr_used'] is True
-
-
-@pytest.mark.asyncio
-async def test_full_ocr_preserves_original_page_numbers():
-    async def ocr(data, mime, pages): return {0: 'First page', 2: 'Third page'}
-    out = await aread_doc(b'%PDF', filename='scan.pdf', force_ocr=True, ocr_fn=ocr)
-    assert [(page.number, page.text) for page in out.pages] == [(1, 'First page'), (3, 'Third page')]
+async def test_aread_doc_no_ocr_kwargs_and_image_stays_vision_only():
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new('RGB', (40, 20), (200, 100, 50)).save(buf, format='PNG')
+    doc = await aread_doc(buf.getvalue(), filename='scan.png', mode='text')
+    assert doc.n_pages == 1 and doc.pages[0].text == '' and doc.pages[0].status == 'vision_only' and doc.has_images
+    assert 'ocr_used' not in doc.metadata
+    for bad in (dict(ocr=True), dict(ocr_fn=lambda *a: {}), dict(force_ocr=True), dict(ocr_backend='tesseract')):
+        with pytest.raises(TypeError): await aread_doc(b'plain text', filename='a.txt', **bad)
 
 
 
@@ -312,13 +300,6 @@ async def test_asplit_doc_metadata_and_group_page_sections_empty_certain():
         PageDecision(page=2, categories=['invoice'], certain=False),
         PageDecision(page=4, categories=[], certain=True, continuation=True)])
     assert uncertain == [2, 4]
-
-
-@pytest.mark.asyncio
-async def test_aread_doc_ocr_true_with_default_none_backend():
-    from pathlib import Path
-    doc = await aread_doc(Path('tests/fixtures/documents/xberg-fixture.pdf'), ocr=True)
-    assert doc.metadata.get('ocr_used') is False and doc.n_pages >= 1
 
 
 @pytest.mark.asyncio

@@ -324,7 +324,6 @@ dependencies = [
 all = [
     { name = "asyncpg" },
     { name = "defusedxml" },
-    { name = "httpx" },
     { name = "mcpmini" },
     { name = "mdhtml" },
     { name = "mdhtml2docx" },
@@ -339,7 +338,6 @@ dev = [
     { name = "defusedxml" },
     { name = "fastaistyle" },
     { name = "fastship" },
-    { name = "httpx" },
     { name = "mcpmini" },
     { name = "mdhtml" },
     { name = "mdhtml2docx" },
@@ -358,9 +356,6 @@ llm = [
 ]
 mcp = [
     { name = "mcpmini" },
-]
-ocr = [
-    { name = "httpx" },
 ]
 office = [
     { name = "defusedxml" },
@@ -382,12 +377,11 @@ requires-dist = [
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30" },
     { name = "defusedxml", marker = "extra == 'office'", specifier = ">=0.7" },
     { name = "docai", extras = ["all"], marker = "extra == 'dev'" },
-    { name = "docai", extras = ["llm", "mcp", "ocr", "office", "pdf", "postgres"], marker = "extra == 'all'" },
+    { name = "docai", extras = ["llm", "mcp", "office", "pdf", "postgres"], marker = "extra == 'all'" },
     { name = "fastaistyle", marker = "extra == 'dev'", specifier = ">=0.0.25" },
     { name = "fastcore", specifier = ">=2.3.16" },
     { name = "fastpdfium", specifier = ">=0.0.2" },
     { name = "fastship", marker = "extra == 'dev'", specifier = ">=0.1.49" },
-    { name = "httpx", marker = "extra == 'ocr'", specifier = ">=0.28" },
     { name = "mcpmini", marker = "extra == 'mcp'", specifier = ">=0.0.5" },
     { name = "mdhtml", marker = "extra == 'pdf'", specifier = ">=0.2.5" },
     { name = "mdhtml2docx", marker = "extra == 'office'", specifier = ">=0.1.14" },
@@ -403,7 +397,7 @@ requires-dist = [
     { name = "typst", marker = "extra == 'pdf'", specifier = ">=0.15" },
     { name = "xberg", specifier = ">=1.5.5,<2" },
 ]
-provides-extras = ["llm", "ocr", "office", "pdf", "mcp", "postgres", "all", "dev"]
+provides-extras = ["llm", "office", "pdf", "mcp", "postgres", "all", "dev"]
 
 [[package]]
 name = "execnb"

@@ -25,7 +25,6 @@ dependencies = [
 
 [project.optional-dependencies]
 llm = ["python-fastllm>=0.0.105"]
-ocr = ["httpx>=0.28"]
 office = [
     "oxml>=0.1.17",
     "mdhtml2docx>=0.1.14",
@@ -35,7 +34,7 @@ office = [
 pdf = ["mdhtml>=0.2.5", "typst>=0.15", "pypdf>=5"]
 mcp = ["mcpmini>=0.0.5"]
 postgres = ["asyncpg>=0.30"]
-all = ["docai[llm,ocr,office,pdf,mcp,postgres]"]
+all = ["docai[llm,office,pdf,mcp,postgres]"]
 dev = ["fastship>=0.1.49", "fastaistyle>=0.0.25", "pycachy>=0.0.25", "pydantic>=2", "pytest>=9", "pytest-asyncio>=1.4", "docai[all]"]
 
 [project.urls]
@@ -72,7 +71,7 @@ skip_paths = [".venv", ".worktrees", "build", "dist", "_docs", "docai/_modidx.py
 [tool.fastship]
 branch = "main"
 release = "tag"
-tst_flags = "notest ocr"
+tst_flags = "notest"
 
 [[tool.uv.index]]
 name = "ease"

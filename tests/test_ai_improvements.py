@@ -116,3 +116,35 @@ def test_review_vision_validation_parallel_checklist_and_llm_register():
     assert len(reg) == 1 and reg[0].listed_ref == 'Anlage A'
     assert len(prec) == 1 and prec[0].label == 'Vertrag'
     assert len(findings) == 2 and progress[-1] == ('checklist', 2, 2)
+
+
+def test_sectionwise_toc_alignment_restarting_and_shifted_offsets():
+    from docai.tree import _align_toc, build_nodes, split_large_nodes
+    pages = ['Cover', 'Inhaltsverzeichnis\n1. Lagebericht 1\n2. Konzernabschluss 101\n3. Anhang Abschluss 194\nAnlage A 1\nAnlage B 5'] + ['Body'] * 208
+    pages[4] = '1. Lagebericht\nWirtschaftsbericht.'
+    pages[106] = '2. Konzernabschluss\nBilanz und GuV.'
+    pages[199] = '3. Anhang Abschluss\nAngaben zum Konzernabschluss.'
+    pages[201] = 'Anlage A\nBeginnt bei Seite 1.'
+    pages[205] = 'Anlage B\nFortsetzung der Anlage.'
+    units = Doc.from_pages(pages, filename='annual_report.pdf').to_units()
+    rows = (('1. Lagebericht', 1), ('1.5 Risiko', 50), ('2. Konzernabschluss', 101),
+        ('3. Anhang Abschluss', 194), ('Anlage A', 1), ('Anlage B', 5))
+    toc = [dict(level=1, title=t, page=p) for t, p in rows]
+    _align_toc(toc, units)
+    assert [e['page'] for e in toc] == [5, 54, 107, 200, 202, 206]
+
+    same_pg = Doc.from_pages(['Vorwort', '1. Scope\n2. Pricing', 'Schlussseite'], filename='same.pdf').to_units()
+    nodes = build_nodes('same', same_pg, title='same.pdf',
+        headings=[dict(level=1, title='1. Scope', page=2), dict(level=1, title='2. Pricing', page=2)], optimize=False)
+    titles = [n.title for n in nodes]
+    assert 'Introduction' in titles and '1. Scope' in titles and '2. Pricing' in titles
+    covered = {uid for n in nodes for uid in n.unit_ids}
+    assert {u.id for u in same_pg} <= covered
+
+    long_pages = [f'Page {i}' for i in range(1, 15)]
+    long_pages[8] = '# Section B\nStarts on page 9.'
+    long_units = Doc.from_pages(long_pages, filename='long.pdf').to_units()
+    from docai.core import TreeNode
+    root = TreeNode('r', None, 'Report', unit_ids=[u.id for u in long_units], level=0)
+    parts = split_large_nodes([root], long_units, max_pages=10)
+    assert [(n.page_start, n.page_end) for n in parts if n.parent_id == 'r'] == [(1, 8), (9, 14)]

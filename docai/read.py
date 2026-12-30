@@ -27,7 +27,7 @@ from email import policy as email_policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Literal, Mapping
 from fastcore.aio import maybe_await, run_sync
 from fastcore.basics import patch
 from fastcore.foundation import L
@@ -671,13 +671,11 @@ def _pdf_outline(item, pages)->list[dict]:
     return out
 
 # %% #91c39a76
-async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False,
-    ocr_backend:str='none', ocr_language:str='de', force_ocr:bool=False)->Doc:
+async def _read_via_xberg(data:bytes, filename:str, mime:str)->Doc:
     import xberg
-    ocr_cfg = xberg.OcrConfig(enabled=True, backend=ocr_backend, language=[ocr_language]) if (ocr and ocr_backend and ocr_backend != 'none') else None
     pdf_cfg = xberg.PdfConfig(hierarchy=xberg.HierarchyConfig(enabled=True)) if mime == 'application/pdf' else None
-    cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=ocr_cfg, pdf_options=pdf_cfg,
-        include_document_structure=bool(mime == 'application/pdf'), output_format='plain', force_ocr=bool(ocr_cfg and force_ocr), disable_ocr=ocr_cfg is None)
+    cfg = xberg.ExtractionConfig(pages=xberg.PageConfig(extract_pages=True), ocr=None, pdf_options=pdf_cfg,
+        include_document_structure=bool(mime == 'application/pdf'), output_format='plain', force_ocr=False, disable_ocr=True)
     item, error = None, ''
     try:
         res = await xberg.extract(xberg.ExtractInput(kind='bytes', bytes=data, mime_type=mime, filename=filename), cfg)
@@ -690,35 +688,9 @@ async def _read_via_xberg(data:bytes, filename:str, mime:str, *, ocr:bool=False,
         else L(Page(number=int(pg.page_number), text=str(pg.content or ''), tables=list(pg.tables or [])) for pg in item.pages) if item.pages
         else L([Page(1, str(item.content or ''), tables=list(item.tables or []))]))
     outline, method = _pdf_outline(item, pages) if mime == 'application/pdf' else [], str(getattr(item, 'extraction_method', '') or '')
-    metadata = dict(reader='xberg', extraction_method=method, ocr_used=bool(ocr and (force_ocr or 'ocr' in method.lower() or mime.startswith('image/'))),
+    metadata = dict(reader='xberg', extraction_method=method,
         parser_version=f'docai:{__version__}/xberg:{xberg.__version__}', **(dict(read_error=error) if error else {}))
     return Doc(filename=filename, pages=pages, outline=outline, metadata=metadata, source_bytes=data, mime_type=mime)
-
-# %% #05931c33
-async def _read_with_ocr_fn(data:bytes, fname:str, mime:str, ocr_fn:Callable, *, force_ocr:bool=False, min_text_density:int=40)->Doc:
-    if force_ocr or mime.startswith('image/'):
-        ocr_pages = await maybe_await(ocr_fn(data, mime, None))
-        pages = L(Page(number=k + 1, text=ocr_pages[k]) for k in sorted(ocr_pages))
-        return Doc(filename=fname, pages=pages,
-            metadata=dict(reader='ocr_fn', ocr_used=True), source_bytes=data, mime_type=mime)
-    native = None
-    try: native = await _read_via_xberg(data, fname, mime, ocr=False)
-    except Exception: native = None
-    if native is None or not native.pages:
-        ocr_pages = await maybe_await(ocr_fn(data, mime, None))
-        pages = L(Page(number=k + 1, text=ocr_pages[k]) for k in sorted(ocr_pages))
-        return Doc(filename=fname, pages=pages,
-            metadata=dict(reader='ocr_fn', ocr_used=True), source_bytes=data, mime_type=mime)
-    unreadable = [i for i, p in enumerate(native.pages)
-        if text_quality(p.text, 1)['needs_vision'] or text_quality(p.text, 1)['chars_per_page'] < min_text_density]
-    if not unreadable:
-        native.metadata['ocr_used'] = False
-        return native
-    ocr_pages = await maybe_await(ocr_fn(data, mime, unreadable))
-    merged = L(Page(number=p.number, text=ocr_pages.get(i, p.text) if i in unreadable else p.text, tables=p.tables)
-        for i, p in enumerate(native.pages))
-    return Doc(id=native.id, filename=fname, pages=merged,
-        metadata=dict(reader='xberg+ocr_fn', ocr_used=True, ocr_pages=unreadable), source_bytes=data, mime_type=mime)
 
 # %% #dcbca42b
 def is_blank_image(image:bytes)->bool:
@@ -799,36 +771,26 @@ def _read_text_doc(data, fname, suffix, mime):
     if suffix in {'.txt', '.md', '.markdown', '.rst', '.csv'}:
         txt = decode_text(data)
         return Doc(filename=fname, pages=L([Page(1, txt)]), outline=_md_outline(txt),
-            metadata=dict(reader='text', ocr_used=False), source_bytes=data, mime_type=mime)
+            metadata=dict(reader='text'), source_bytes=data, mime_type=mime)
     if suffix in {'.html', '.htm'}:
         txt = strip_html(decode_text(data))
         return Doc(filename=fname,
-            pages=L([Page(1, txt)]), metadata=dict(reader='html', ocr_used=False), source_bytes=data, mime_type='text/html')
+            pages=L([Page(1, txt)]), metadata=dict(reader='html'), source_bytes=data, mime_type='text/html')
     if suffix == '.eml' or mime == 'message/rfc822':
         parsed = parse_email_bytes(data, include_attachments=False)
         return Doc(filename=fname,
-            pages=L([Page(1, parsed['text'])]), metadata=dict(reader='eml', headers=parsed['headers'], defects=parsed['defects'], ocr_used=False),
+            pages=L([Page(1, parsed['text'])]), metadata=dict(reader='eml', headers=parsed['headers'], defects=parsed['defects']),
             source_bytes=data, mime_type='message/rfc822')
 
 # %% #aefa346c
-async def _read_image_doc(data, fname, mime, mode, max_dim, ocr_fn, ocr_backend, ocr_language):
+async def _read_image_doc(data, fname, mime, max_dim):
     img = prepare_image(data, max_dim=max_dim)
-    txt, ocr_used = '', False
-    if mode == 'text':
-        if ocr_fn is not None:
-            res_map = await maybe_await(ocr_fn(data, mime, None))
-            txt, ocr_used = '\n'.join(res_map[k] for k in sorted(res_map)), True
-        else:
-            try:
-                txt = (await _read_via_xberg(data, fname, mime, ocr=True, ocr_backend=ocr_backend, ocr_language=ocr_language, force_ocr=True)).text
-                ocr_used = True
-            except Exception: txt = ''
-    return Doc(filename=fname,
-        pages=L([Page(1, txt, image=img)]), metadata=dict(reader='image', ocr_used=ocr_used), source_bytes=data, mime_type=mime)
+    return Doc(filename=fname, pages=L([Page(1, '', image=img, status='vision_only')]),
+        metadata=dict(reader='image'), source_bytes=data, mime_type=mime)
 
 # %% #7ab01d13
 async def _read_pdf_vision(data, fname, mime, dpi, max_dim, max_pages):
-    doc = await _read_via_xberg(data, fname, mime, ocr=False)
+    doc = await _read_via_xberg(data, fname, mime)
     doc.metadata['reader'] = 'vision+xberg'
     doc.metadata['vision_policy'] = dict(dpi=dpi, max_width=max_dim, max_height=max_dim)
     if max_pages:
@@ -837,12 +799,12 @@ async def _read_pdf_vision(data, fname, mime, dpi, max_dim, max_pages):
     return doc
 
 # %% #1ffefdb8
-async def _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr):
-    try: return await _read_via_xberg(data, fname, mime, ocr=ocr, ocr_backend=ocr_backend, ocr_language=ocr_language, force_ocr=force_ocr)
+async def _read_xberg_or_msg(data, fname, mime):
+    try: return await _read_via_xberg(data, fname, mime)
     except Exception:
         if Path(fname).suffix.lower() == '.msg' or mime == 'application/vnd.ms-outlook':
             return Doc(filename=fname, pages=L([Page(1, extract_msg_fallback(data))]),
-                metadata=dict(reader='msg_fallback', ocr_used=False), source_bytes=data, mime_type='application/vnd.ms-outlook')
+                metadata=dict(reader='msg_fallback'), source_bytes=data, mime_type='application/vnd.ms-outlook')
         raise
 
 # %% #aa4416b4
@@ -880,12 +842,10 @@ def _tag_container_pages(sub:Doc, container_path:str, offset:int, extra:dict|Non
     return pages, outline
 
 # %% #bdf2d7fa
-async def _read_container_doc(data:bytes, fname:str, suffix:str, mime:str, *, mode:Mode, dpi:int, max_dim:int,
-    ocr:bool, ocr_fn:Callable|None, ocr_backend:str, ocr_language:str, force_ocr:bool, min_text_density:int, max_pages:int)->Doc:
-    sub_kw = dict(mode=mode, dpi=dpi, max_dim=max_dim, ocr=ocr, ocr_fn=ocr_fn, ocr_backend=ocr_backend,
-        ocr_language=ocr_language, force_ocr=force_ocr, min_text_density=min_text_density, max_pages=max_pages)
+async def _read_container_doc(data:bytes, fname:str, suffix:str, mime:str, *, mode:Mode, dpi:int, max_dim:int, max_pages:int)->Doc:
+    sub_kw = dict(mode=mode, dpi=dpi, max_dim=max_dim, max_pages=max_pages)
     if suffix == '.msg':
-        doc = await _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr)
+        doc = await _read_xberg_or_msg(data, fname, mime)
         pages, outline = _tag_container_pages(doc, fname, 0)
         return replace(doc, pages=L(pages), outline=outline, metadata=dict(doc.metadata, container_entries=[fname]))
     pages, outline, entries = [], [], []
@@ -913,15 +873,9 @@ async def _aread_doc(
     mode:Mode='text', # `"text"` (extract text/structure) or `"vision"` (attach rendered page images)
     dpi:int=150, # PDF rasterization DPI for vision mode
     max_dim:int=1568, # Longest-edge image cap for vision mode
-    ocr:bool=False, # Enable local OCR when using `xberg`
-    ocr_fn:Callable|None=None, # Optional async/sync `(data, mime, pages) -> {idx: text}` OCR backend
-    ocr_backend:str='none', # Local `xberg` OCR backend when `ocr=True`
-    ocr_language:str='de', # OCR language hint
-    force_ocr:bool=False, # Run OCR on all pages even when native text is present
-    min_text_density:int=40, # Minimum chars/page before selective `ocr_fn` triggers
     max_pages:int=0, # Images to preload in vision mode; all physical pages remain addressable
 )->Doc:
-    "Read a document into a `Doc`, supporting selective per-page OCR and vision-based PageIndex."
+    "Read a document into a `Doc` for text-based or vision-based PageIndex without OCR."
     check_mode(mode)
     if max_pages < 0: raise ValueError('max_pages must be non-negative.')
     if isinstance(src, Doc):
@@ -930,17 +884,14 @@ async def _aread_doc(
     data, fname = _doc_source(src, filename)
     suffix, mime = Path(fname).suffix.lower(), _guess_mime(fname, data)
     if suffix in {'.zip', '.eml', '.msg'}:
-        return await _read_container_doc(data, fname, suffix, mime, mode=mode, dpi=dpi, max_dim=max_dim,
-            ocr=ocr, ocr_fn=ocr_fn, ocr_backend=ocr_backend, ocr_language=ocr_language,
-            force_ocr=force_ocr, min_text_density=min_text_density, max_pages=max_pages)
+        return await _read_container_doc(data, fname, suffix, mime, mode=mode, dpi=dpi, max_dim=max_dim, max_pages=max_pages)
     native = _read_text_doc(data, fname, suffix, mime) or _read_office_doc(data, fname, suffix)
     if native is not None: return native
     if mime.startswith('image/') or suffix in {'.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff'}:
-        return await _read_image_doc(data, fname, mime, mode, max_dim, ocr_fn, ocr_backend, ocr_language)
+        return await _read_image_doc(data, fname, mime, max_dim)
     if mode == 'vision' and (mime == 'application/pdf' or suffix == '.pdf'):
         return await _read_pdf_vision(data, fname, mime, dpi, max_dim, max_pages)
-    if ocr_fn is not None: return await _read_with_ocr_fn(data, fname, mime, ocr_fn, force_ocr=force_ocr, min_text_density=min_text_density)
-    return await _read_xberg_or_msg(data, fname, mime, ocr, ocr_backend, ocr_language, force_ocr)
+    return await _read_xberg_or_msg(data, fname, mime)
 
 # %% #ebd8d2af
 async def _aread_doc_cached(src, cache_max_entries:int, **kwargs)->Doc:
@@ -970,8 +921,7 @@ async def aread_doc(
     **kwargs,
 )->Doc:
     "Read every physical page with optional host document and immutable revision identifiers. Sync variant: `read_doc`."
-    if use_cache and not isinstance(src, Doc) and kwargs.get('ocr_fn') is None:
-        doc = await _aread_doc_cached(src, cache_max_entries, **kwargs)
+    if use_cache and not isinstance(src, Doc): doc = await _aread_doc_cached(src, cache_max_entries, **kwargs)
     else:
         doc = await _aread_doc(src, **kwargs)
         doc.metadata.setdefault('parser_version', f'docai:{__version__}')

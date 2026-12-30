@@ -74,23 +74,33 @@ def _title_on_page(title:str, text:str)->bool:
     words = [w for w in re.findall(r'[\w-]+', t) if len(w) >= 3]
     return bool(words) and sum(w in h for w in words) / len(words) >= 0.6
 
+def _toc_listing_pages(entries:list[dict], by_page:dict[int,str])->set[int]:
+    hits = {}
+    for ent in entries:
+        printed, title = ent.get('page'), str(ent.get('title') or '').strip()
+        if not isinstance(printed, int) or not title: continue
+        for phys, txt in by_page.items():
+            if _title_on_page(title, txt): hits.setdefault(phys, set()).add(printed)
+    return {phys for phys, printed_set in hits.items() if len(printed_set) >= 3}
+
 # %% #b0d9a9b4
 def estimate_page_offset(
     entries:list[dict], # ToC entries `[{level, title, page}]`
     units:list[Unit], # Ordered document units
 )->int:
-    "Estimate `physical_page - printed_page` by matching ToC titles against unit texts."
+    "Estimate `physical_page - printed_page` by matching ToC titles against non-ToC unit texts."
     by_page = {u.page or (u.ordinal + 1): u.text for u in units}
+    toc_pgs = _toc_listing_pages(entries, by_page)
+    body = {p: t for p, t in by_page.items() if p not in toc_pgs} or by_page
     votes = {}
-    for ent in entries[:15]:
-        printed = ent.get('page')
-        title = str(ent.get('title') or '').strip()
+    for ent in entries:
+        printed, title = ent.get('page'), str(ent.get('title') or '').strip()
         if not isinstance(printed, int) or not title: continue
-        for phys, txt in by_page.items():
+        for phys, txt in body.items():
             if _title_on_page(title, txt):
                 off = phys - printed
-                if -5 <= off <= 30: votes[off] = votes.get(off, 0) + 1
-    return max(votes, key=votes.get) if votes else 0
+                if -10 <= off <= max(30, len(by_page)): votes[off] = votes.get(off, 0) + 1
+    return max(votes, key=lambda o: (votes[o], -abs(o))) if votes else 0
 
 # %% #e88a9c80
 async def _toc_batch(doc:Doc, chunk:list[Unit], llm, mode:Mode)->dict:
@@ -158,9 +168,59 @@ def _toc_entries(entries):
     return out
 
 
+def _toc_anchors(seg, body, min_phys):
+    cands = [(i, p, p - seg[i]['page']) for i, e in enumerate(seg) if isinstance(e.get('page'), int) and e.get('title')
+        for p in sorted(body) if p >= min_phys and _title_on_page(e['title'], body[p])]
+    if not cands: return []
+    dp = [100.0 - 0.001 * abs(off) - 0.0001 * (p - min_phys) for _, p, off in cands]
+    prev = [-1] * len(cands)
+    for k, (ib, pb, offb) in enumerate(cands):
+        for j in range(k):
+            ia, pa, offa = cands[j]
+            if ia >= ib or pb < pa or offb < offa - 2: continue
+            bonus = 30.0 if offb == offa else (15.0 if 0 < offb - offa <= 6 else 0.0)
+            if pb == pa and seg[ib]['page'] > seg[ia]['page']: bonus -= 5.0
+            cand_score = dp[j] + 100.0 + bonus - 0.0001 * abs(offb - offa)
+            if cand_score > dp[k]: dp[k], prev[k] = cand_score, j
+    best, chain = max(range(len(cands)), key=dp.__getitem__), []
+    while best != -1:
+        chain.append((cands[best][0], cands[best][1]))
+        best = prev[best]
+    return list(reversed(chain))
+
+
 def _align_toc(entries, units):
-    if offset := estimate_page_offset(entries, units):
-        for entry in entries: entry['page'] = max(1, entry['page'] + offset)
+    by_page = {u.page or (u.ordinal + 1): u.text for u in units}
+    if not entries or not by_page: return
+    toc_pgs = _toc_listing_pages(entries, by_page)
+    body, max_phys = {p: t for p, t in by_page.items() if p not in toc_pgs} or by_page, max(by_page)
+    segs, cur = [], []
+    for e in entries:
+        if cur and isinstance(e.get('page'), int) and isinstance(cur[-1].get('page'), int) and e['page'] < cur[-1]['page']:
+            segs.append(cur)
+            cur = []
+        cur.append(e)
+    if cur: segs.append(cur)
+    min_phys = 1
+    for seg in segs:
+        anchors = _toc_anchors(seg, body, min_phys)
+        if not anchors: continue
+        a_map, printed = dict(anchors), [e['page'] for e in seg]
+        prev_p = min_phys
+        for j, e in enumerate(seg):
+            if j in a_map: aligned = a_map[j]
+            elif j < anchors[0][0]:
+                i0, p0 = anchors[0]
+                aligned = max(min_phys, min(p0, printed[j] + (p0 - printed[i0])))
+            elif j > anchors[-1][0]:
+                il, pl = anchors[-1]
+                aligned = max(pl, min(max_phys, printed[j] + (pl - printed[il])))
+            else:
+                il, pl = max((a for a in anchors if a[0] < j), key=lambda a: a[0])
+                ir, pr = min((a for a in anchors if a[0] > j), key=lambda a: a[0])
+                aligned = max(pl, min(pr, printed[j] + (pl - printed[il])))
+            e['page'] = prev_p = max(prev_p, max(1, aligned))
+        min_phys = max(min_phys, prev_p)
 
 # %% #bc425fbe
 def _node_pages(unit_ids:list[str], umap:dict[str,Unit])->tuple[int|None,int|None]:
@@ -176,6 +236,17 @@ def _compact_summary(n:TreeNode, kids:list[TreeNode], umap:dict[str,Unit])->str:
             if u := umap.get(uid): parts.append(u.summary or norm_ws(u.text)[:220] or (f'[image {u.locator}]' if u.image else ''))
     return '\n'.join(p for p in parts if p)[:1000]
 
+def _split_index(uids:list[str], umap:dict[str,Unit], max_pages:int, max_tokens:int)->int:
+    mid = max(1, len(uids) // 2)
+    lo, hi = max(1, mid - max(1, len(uids) // 4)), min(len(uids) - 1, mid + max(1, len(uids) // 4))
+    target = min(mid, max_pages) if len(uids) <= max_pages * 2 else mid
+    anchors = [i for i in range(lo, hi + 1) if (u := umap.get(uids[i])) and (u.heading or detect_heading(u.text))]
+    if not anchors: return mid
+    def _key(i):
+        toks = sum(estimate_tokens(umap[uid].text) for uid in uids[:i] if uid in umap)
+        return (0 if i <= max_pages and toks <= max_tokens else 1, abs(i - target), abs(i - mid))
+    return min(anchors, key=_key)
+
 # %% #639774b8
 def split_large_nodes(
     nodes:list[TreeNode], # Tree nodes
@@ -184,14 +255,14 @@ def split_large_nodes(
     max_pages:int=10, # Maximum units/pages per leaf node before recursive splitting
     max_tokens:int=16000, # Maximum estimated tokens per leaf node before splitting
 )->list[TreeNode]:
-    "Recursively subdivide leaf nodes exceeding `max_pages` or `max_tokens`."
+    "Recursively subdivide leaf nodes exceeding `max_pages` or `max_tokens`, preferring section boundaries near the budget."
     umap = {u.id: u for u in units}
     has_kids = {n.parent_id for n in nodes if n.parent_id is not None}
     out = list(nodes)
     def _split(parent:TreeNode, uids:list[str]):
         toks = sum(estimate_tokens(umap[uid].text) for uid in uids if uid in umap)
         if len(uids) <= 1 or (len(uids) <= max_pages and toks <= max_tokens): return
-        mid = max(1, len(uids) // 2)
+        mid = _split_index(uids, umap, max_pages, max_tokens)
         parent.unit_ids = []
         for idx, chunk in enumerate((uids[:mid], uids[mid:])):
             p0, p1 = _node_pages(chunk, umap)
@@ -254,19 +325,23 @@ def _heading_nodes(root, document_id, units, page_heads):
         if not heads and u.heading: heads = [(1, u.heading)]
         if not heads and (det := detect_heading(u.text)): heads = [det]
         if heads:
-            lvl, htxt = heads[0]
-            while len(stack) > 1 and stack[-1][0] >= lvl: stack.pop()
-            sec = TreeNode(id=stable_id(document_id, 'sec', u.id, len(all_nodes), htxt), parent_id=stack[-1][1].id, title=htxt[:180],
-                ordinal=u.ordinal, document_id=document_id, level=lvl, key_items=[t for _, t in heads[1:] if t != htxt][:12])
-            all_nodes.append(sec)
-            stack.append((lvl, sec))
-            cur = sec
-        elif cur is None:
-            cur = TreeNode(id=stable_id(document_id, 'intro', u.id), parent_id=root.id, title='Introduction',
-                ordinal=u.ordinal, document_id=document_id, level=1)
-            all_nodes.append(cur)
-            stack.append((1, cur))
-        cur.unit_ids.append(u.id)
+            seen_pg = set()
+            for lvl, htxt in heads:
+                if htxt in seen_pg: continue
+                seen_pg.add(htxt)
+                while len(stack) > 1 and stack[-1][0] >= lvl: stack.pop()
+                sec = TreeNode(id=stable_id(document_id, 'sec', u.id, len(all_nodes), htxt), parent_id=stack[-1][1].id,
+                    title=htxt[:180], ordinal=u.ordinal, document_id=document_id, level=lvl, unit_ids=[u.id])
+                all_nodes.append(sec)
+                stack.append((lvl, sec))
+                cur = sec
+        else:
+            if cur is None:
+                cur = TreeNode(id=stable_id(document_id, 'intro', u.id), parent_id=root.id, title='Introduction',
+                    ordinal=u.ordinal, document_id=document_id, level=1)
+                all_nodes.append(cur)
+                stack.append((1, cur))
+            cur.unit_ids.append(u.id)
     return all_nodes
 
 # %% #4976ec82
